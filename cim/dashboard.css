@@ -436,6 +436,13 @@ textarea {
 .spacer {
     flex: 1;
 }
+@media (max-width: 799px) {
+    .topbar,
+    .header-actions {
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+}
 @media (max-width: 900px) {
     .toolbar {
         align-items: stretch;
