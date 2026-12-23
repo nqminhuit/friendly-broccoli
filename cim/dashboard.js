@@ -13,11 +13,8 @@
     const RERUN_UNCERTAIN = 'Request may have been accepted; check GitHub before retrying.';
     const CANCEL_REQUESTED = 'Cancel requested';
     const CANCEL_COOLDOWN_MS = 60000;
-    const RunState = globalThis.CimRunState || null;
-    const attemptAdvance = (previous, next) =>
-        RunState ? RunState.isAttemptAdvance(previous, next) : next !== null && Number(next) > Number(previous || 0);
-    const mergeRun = (current, incoming) =>
-        RunState ? RunState.mergeRunMetadata(current, incoming) : { run: { ...current, ...incoming }, advanced: false, downgraded: false };
+    const { isAttemptAdvance: attemptAdvance, mergeRunMetadata: mergeRun } = globalThis.CimRunState;
+    const { ACTIVE_RUN_STATUSES: activeStates, safeGitHubUrl } = globalThis.CimGitHubRules;
     const state = {
         profiles: [],
         selected: '',
@@ -46,7 +43,6 @@
     const profileKey = (id, repo) => `${id}${KEY_SEPARATOR}${repo.toLocaleLowerCase('en-US')}`;
     const runKey = (id, repo, run) => `${profileKey(id, repo)}${KEY_SEPARATOR}${run.id}`;
     const repoKey = (repo) => repo.toLocaleLowerCase('en-US');
-    const activeStates = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
     const monitor = new CimMonitor.ForegroundMonitor({
         cycle: refreshLatest,
         onCycle: (error, result) => {
@@ -353,7 +349,7 @@
                 cancelButton.addEventListener('click', () => cancelRun(item));
                 actions.append(cancelButton);
             }
-            const githubUrl = safeGitHubLink(run.html_url);
+            const githubUrl = safeGitHubUrl(run.html_url);
             const linkCell = document.createElement('div');
             linkCell.className = 'run-link';
             if (githubUrl) {
@@ -424,14 +420,6 @@
         );
         $('older').disabled = !selectedEntries.length || state.loading;
         $('older').textContent = state.loading ? 'Loading…' : 'Load older runs';
-    }
-    function safeGitHubLink(value) {
-        try {
-            const url = new URL(value);
-            return url.protocol === 'https:' && url.origin === 'https://github.com' && !url.username && !url.password ? url.href : '';
-        } catch {
-            return '';
-        }
     }
     function jobState(job) {
         return job.conclusion || job.status || 'unknown';
@@ -509,7 +497,7 @@
             box.className = 'job-card';
             const title = document.createElement('div');
             title.className = 'job-title';
-            const href = safeGitHubLink(job.html_url);
+            const href = safeGitHubUrl(job.html_url);
             if (href) {
                 const link = document.createElement('a');
                 link.href = href;
@@ -650,6 +638,7 @@
         }
         render();
     }
+    // Returns how many GitHub requests it made, for the poll's request budget.
     async function loadDetails(key, force = false) {
         const live = state.runs.get(key),
             detail = state.details.get(key);
@@ -660,11 +649,11 @@
             document.visibilityState !== 'visible' ||
             state.detailOperations.has(key)
         )
-            return;
-        if (!force && detail.loaded && !detail.pending && !state.pendingReruns.get(key) && !activeStates.has(live.run.status)) return;
+            return 0;
+        if (!force && detail.loaded && !detail.pending && !state.pendingReruns.get(key) && !activeStates.has(live.run.status)) return 0;
         const profile = state.profiles.find((candidate) => candidate.id === live.profileId),
             entry = profile && clientFor(profile);
-        if (!profile || !entry || entry.client.authInvalid || entry.suspendedRepos.has(repoKey(live.repo))) return;
+        if (!profile || !entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(live.repo))) return 0;
         const target = { profileId: live.profileId, token: profile.token, repo: live.repo, runId: live.run.id };
         const controller = new AbortController(),
             op = { controller, profileId: target.profileId, token: target.token, repo: target.repo, runId: target.runId };
@@ -683,9 +672,11 @@
                 item && item.profileId === target.profileId && item.repo === target.repo && String(item.run.id) === String(target.runId)
             );
         };
+        let requests = 0;
         try {
+            requests++;
             const metadata = await entry.client.getRun(owner, repo, target.runId, { signal: controller.signal });
-            if (!current()) return;
+            if (!current()) return requests;
             const merged = mergeRun(state.runs.get(key).run, metadata);
             if (!merged.downgraded) state.runs.get(key).run = merged.run;
             const attempt = merged.downgraded ? detail.attempt : (metadata.run_attempt ?? detail.attempt);
@@ -703,41 +694,36 @@
                 detail.total = 0;
                 detail.loaded = false;
                 detail.stale = false;
-                return;
+                return requests;
             }
             if (hasPending && attemptAdvance(pendingAttempt, attempt) && detail.permissionDenied) {
                 clearPending(key);
                 detail.error = 'A new attempt started, but GitHub denied access to its job details.';
                 detail.ambiguous = false;
-                return;
+                return requests;
             }
-            if (detail.permissionDenied && !hasPending) return;
+            if (detail.permissionDenied && !hasPending) return requests;
             const expectedAttempt = detail.attempt;
             const pages = new Set(),
                 jobs = new Map();
             let url = null,
                 total = 0;
             do {
-                const pageUrl =
-                    url ||
-                    (expectedAttempt
-                        ? `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(target.runId)}/attempts/${encodeURIComponent(expectedAttempt)}/jobs?per_page=100`
-                        : `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(target.runId)}/jobs?filter=latest&per_page=100`);
-                if (pages.has(pageUrl)) throw new Error('GitHub returned a repeated jobs page; details are incomplete.');
-                pages.add(pageUrl);
+                // The client builds the first page; a repeated next link would loop forever.
+                if (url && pages.has(url)) throw new Error('GitHub returned a repeated jobs page; details are incomplete.');
+                if (url) pages.add(url);
+                const options = { url, signal: controller.signal };
+                requests++;
                 const result = expectedAttempt
-                    ? await entry.client.listAttemptJobs(owner, repo, target.runId, expectedAttempt, {
-                          url: pageUrl,
-                          signal: controller.signal,
-                      })
-                    : await entry.client.listLatestJobs(owner, repo, target.runId, { url: pageUrl, signal: controller.signal });
+                    ? await entry.client.listAttemptJobs(owner, repo, target.runId, expectedAttempt, options)
+                    : await entry.client.listLatestJobs(owner, repo, target.runId, options);
                 // Drop old-attempt pages that finished after a newer attempt invalidated them.
-                if (!current() || detail.attempt !== expectedAttempt) return;
+                if (!current() || detail.attempt !== expectedAttempt) return requests;
                 total = Math.max(total, result.total);
                 for (const job of result.jobs) if (job?.id !== undefined) jobs.set(job.id, job);
                 url = result.links.next || null;
             } while (url);
-            if (!current() || detail.attempt !== expectedAttempt) return;
+            if (!current() || detail.attempt !== expectedAttempt) return requests;
             detail.jobs = [...jobs.values()];
             detail.total = Math.max(total, detail.jobs.length);
             detail.loaded = true;
@@ -757,6 +743,7 @@
                 if (state.details.get(key) === detail) render();
             }
         }
+        return requests;
     }
     async function rerun(item, failedOnly) {
         const key = runKey(item.profileId, item.repo, item.run),
@@ -908,14 +895,6 @@
             render();
         }
     }
-    function safeDispatchUrl(value) {
-        try {
-            const url = new URL(value);
-            return url.protocol === 'https:' && url.origin === 'https://github.com' && !url.username && !url.password ? url.href : '';
-        } catch {
-            return '';
-        }
-    }
     const PIN_TRANSIENT_ATTEMPTS = 30;
 
     function pinOwned(profileId, repo, token) {
@@ -970,7 +949,7 @@
                     profileId,
                     profileName: owned.profile.name,
                     repo,
-                    run: { ...base.run, html_url: safeDispatchUrl(htmlUrl) || base.run.html_url || htmlUrl },
+                    run: { ...base.run, html_url: safeGitHubUrl(htmlUrl) || base.run.html_url || htmlUrl },
                 });
             else return;
             if (base.run.status !== COMPLETED) {
@@ -1062,11 +1041,6 @@
         }
         return entry;
     }
-    function clearRepoCache(entry, repo) {
-        const prefix = `/repos/${repo}/actions/runs`.toLocaleLowerCase('en-US');
-        for (const url of entry.client.cache.keys())
-            if (new URL(url).pathname.toLocaleLowerCase('en-US').startsWith(prefix)) entry.client.cache.delete(url);
-    }
     function reposFor(profile) {
         return profile.repos;
     }
@@ -1112,7 +1086,7 @@
             for (const repo of reposFor(profile)) {
                 if (signal.aborted || cycleEpoch !== state.epoch) break;
                 const key = profileKey(profile.id, repo);
-                if (entry.client.authInvalid || entry.client.retryAt > Date.now() || entry.suspendedRepos.has(repoKey(repo))) continue;
+                if (!entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(repo))) continue;
                 const [owner, name] = repo.split('/');
                 expectedRequests++;
                 try {
@@ -1142,8 +1116,7 @@
                     !profile ||
                     !entry ||
                     entry.token !== tracked.token ||
-                    entry.client.authInvalid ||
-                    entry.client.retryAt > Date.now() ||
+                    !entry.client.canRequest(Date.now()) ||
                     entry.suspendedRepos.has(repoKey(tracked.repo))
                 )
                     continue;
@@ -1186,8 +1159,7 @@
                     !profile ||
                     !entry ||
                     entry.token !== tracked.token ||
-                    entry.client.authInvalid ||
-                    entry.client.retryAt > Date.now() ||
+                    !entry.client.canRequest(Date.now()) ||
                     entry.suspendedRepos.has(repoKey(tracked.repo))
                 )
                     continue;
@@ -1237,13 +1209,12 @@
                 item = state.runs.get(key);
             if (!detail || !item) continue;
             const entry = state.clients.get(item.profileId);
-            if (!entry || entry.client.authInvalid || entry.client.retryAt > Date.now() || entry.suspendedRepos.has(repoKey(item.repo))) {
+            if (!entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(item.repo))) {
                 forceRefreshPending ||= state.forceDetailsRefresh;
                 continue;
             }
             if (state.forceDetailsRefresh) detail.permissionDenied = false;
-            await loadDetails(key, true);
-            expectedRequests += 2 + Math.ceil((detail.total || 0) / 100);
+            expectedRequests += await loadDetails(key, true);
         }
         if (!signal.aborted) state.forceDetailsRefresh = forceRefreshPending;
         if (signal.aborted || cycleEpoch !== state.epoch) return { results, continueMonitoring: false };
@@ -1252,8 +1223,7 @@
             const entry = state.clients.get(profile.id);
             return (
                 entry &&
-                !entry.client.authInvalid &&
-                entry.client.retryAt <= now &&
+                entry.client.canRequest(now) &&
                 profile.repos.some((repo) => !entry.suspendedRepos.has(repoKey(repo)))
             );
         });
@@ -1277,8 +1247,7 @@
         const rateLimited = clients.some(({ client }) => client.retryAt > Date.now());
         const eligible = clients.some(
             (entry) =>
-                !entry.client.authInvalid &&
-                entry.client.retryAt <= Date.now() &&
+                entry.client.canRequest(Date.now()) &&
                 [...entry.repos].some((repo) => !entry.suspendedRepos.has(repo))
         );
         const allRepos = clients.reduce((count, entry) => count + entry.repos.size, 0);
@@ -1501,7 +1470,7 @@
                 const newRepos = new Set(next.repos.map(repoKey));
                 for (const repo of new Set([...oldRepos, ...newRepos]))
                     if (oldRepos.has(repo) !== newRepos.has(repo)) {
-                        clearRepoCache(entry, repo);
+                        entry.client.forgetRuns(repo);
                         entry.suspendedRepos.delete(repo);
                         for (const key of [...state.runs.keys()])
                             if (key.startsWith(`${id}${KEY_SEPARATOR}${repo}${KEY_SEPARATOR}`)) state.runs.delete(key);
@@ -1590,10 +1559,12 @@
         try {
             for (const [key, url] of targets) {
                 if (controller.signal.aborted || document.visibilityState !== 'visible') break;
-                const [id, repo] = key.split(KEY_SEPARATOR);
+                const [id, lowerRepo] = key.split(KEY_SEPARATOR);
                 const profile = state.profiles.find((item) => item.id === id);
                 const entry = state.clients.get(id);
-                if (!profile || !entry || entry.client.authInvalid || entry.suspendedRepos.has(repoKey(repo))) continue;
+                // Map keys are lowercased; requests and run items use the profile's spelling.
+                const repo = profile?.repos.find((item) => repoKey(item) === lowerRepo);
+                if (!repo || !entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(lowerRepo)) continue;
                 const [owner, name] = repo.split('/');
                 try {
                     const value = await entry.client.listRuns(owner, name, { url, signal: controller.signal });

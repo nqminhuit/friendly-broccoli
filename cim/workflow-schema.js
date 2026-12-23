@@ -1,18 +1,13 @@
 (function (root, factory) {
-    const schema = factory();
-    if (typeof module !== 'undefined' && module.exports) module.exports = schema;
+    const node = typeof module !== 'undefined' && module.exports;
+    const schema = factory(node ? require('./github-rules.js') : root.CimGitHubRules);
+    if (node) module.exports = schema;
     root.CimWorkflowSchema = schema;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
-    const MAX_INPUTS = 25;
-    const MAX_PAYLOAD_CHARS = 65535;
-    const MAX_YAML_BYTES = 1048576;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Rules) {
     const MAX_DESCRIPTION_CHARS = 500;
     const MAX_OPTIONS = 50;
     const MAX_OPTION_CHARS = 200;
-    const MAX_INPUT_NAME_CHARS = 100;
     const SUPPORTED_TYPES = ['string', 'boolean', 'number', 'choice', 'environment'];
-    const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-    const INPUT_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
 
     function getYamlLib() {
         if (globalThis.jsyaml && typeof globalThis.jsyaml.load === 'function') return globalThis.jsyaml;
@@ -50,8 +45,6 @@
     function readOnValue(parsed) {
         if (!isPlainMapping(parsed)) return undefined;
         if (Object.prototype.hasOwnProperty.call(parsed, 'on')) return parsed.on;
-        // Tolerate YAML 1.1 boolean-true key without relying on it.
-        if (Object.prototype.hasOwnProperty.call(parsed, true)) return parsed[true];
         return undefined;
     }
 
@@ -63,7 +56,6 @@
         }
         if (isPlainMapping(onValue)) {
             if (Object.prototype.hasOwnProperty.call(onValue, 'workflow_dispatch')) return { found: true, config: onValue.workflow_dispatch };
-            if (Object.prototype.hasOwnProperty.call(onValue, true)) return { found: true, config: onValue[true] };
             return { found: false };
         }
         return { found: false };
@@ -94,10 +86,12 @@
         if (rawInputs === undefined || rawInputs === null) return { ok: true, inputs: [] };
         if (!isPlainMapping(rawInputs)) return { ok: false, reason: 'This workflow’s workflow_dispatch inputs are malformed.' };
         const names = Object.keys(rawInputs);
-        if (names.length > MAX_INPUTS) return { ok: false, reason: `This workflow declares ${names.length} inputs; GitHub supports at most ${MAX_INPUTS}.` };
+        if (names.length > Rules.MAX_INPUTS) {
+            return { ok: false, reason: `This workflow declares ${names.length} inputs; GitHub supports at most ${Rules.MAX_INPUTS}.` };
+        }
         const inputs = [];
         for (const name of names) {
-            if (name.length < 1 || name.length > MAX_INPUT_NAME_CHARS || !INPUT_NAME_PATTERN.test(name) || PROTOTYPE_KEYS.has(name)) return { ok: false, reason: `Unsupported workflow input: ${name}.` };
+            if (!Rules.isInputName(name)) return { ok: false, reason: `Unsupported workflow input: ${name}.` };
             const raw = rawInputs[name];
             const config = raw === null || raw === undefined ? {} : raw;
             if (!isPlainMapping(config)) return { ok: false, reason: `Unsupported value for input ${name}.` };
@@ -111,11 +105,15 @@
             const type = typeRaw === undefined || typeRaw === null ? 'string' : typeRaw;
             if (typeof type !== 'string' || !SUPPORTED_TYPES.includes(type)) return { ok: false, reason: `Unsupported type for input ${name}.` };
             const defaultValue = own(config, 'default');
-            if (defaultValue !== undefined && defaultValue !== null && (typeof defaultValue === 'object')) return { ok: false, reason: `Unsupported default for input ${name}.` };
+            if (defaultValue !== undefined && defaultValue !== null && (typeof defaultValue === 'object')) {
+                return { ok: false, reason: `Unsupported default for input ${name}.` };
+            }
             if (typeof defaultValue === 'number' && !Number.isFinite(defaultValue)) return { ok: false, reason: `Unsupported default for input ${name}.` };
             // Reject unknown declaration keys to avoid silent YAML object values.
             for (const key of Object.keys(config)) {
-                if (!['description', 'required', 'default', 'type', 'options'].includes(key)) return { ok: false, reason: `Unsupported field for input ${name}: ${key}.` };
+                if (!['description', 'required', 'default', 'type', 'options'].includes(key)) {
+                    return { ok: false, reason: `Unsupported field for input ${name}: ${key}.` };
+                }
             }
             if (type !== 'choice' && own(config, 'options') !== undefined) return { ok: false, reason: `Unsupported options for input ${name}.` };
             if (type === 'string' || type === 'environment' || typeRaw === undefined || typeRaw === null) {
@@ -128,19 +126,27 @@
                 inputs.push({ name, type, description, required, default: undefined, options: undefined });
                 continue;
             }
-            if (type === 'boolean' && !absent(defaultValue) && typeof defaultValue !== 'boolean') return { ok: false, reason: `Unsupported default for input ${name}.` };
-            if (type === 'number' && !absent(defaultValue) && (typeof defaultValue !== 'number' || !Number.isFinite(defaultValue))) return { ok: false, reason: `Unsupported default for input ${name}.` };
+            if (type === 'boolean' && !absent(defaultValue) && typeof defaultValue !== 'boolean') {
+                return { ok: false, reason: `Unsupported default for input ${name}.` };
+            }
+            if (type === 'number' && !absent(defaultValue) && (typeof defaultValue !== 'number' || !Number.isFinite(defaultValue))) {
+                return { ok: false, reason: `Unsupported default for input ${name}.` };
+            }
             let options;
             if (type === 'choice') {
                 const rawOptions = own(config, 'options');
-                if (!Array.isArray(rawOptions) || rawOptions.length < 1 || rawOptions.length > MAX_OPTIONS) return { ok: false, reason: `Choice input ${name} needs 1–${MAX_OPTIONS} options.` };
+                if (!Array.isArray(rawOptions) || rawOptions.length < 1 || rawOptions.length > MAX_OPTIONS) {
+                    return { ok: false, reason: `Choice input ${name} needs 1–${MAX_OPTIONS} options.` };
+                }
                 options = [];
                 const seen = new Set();
                 for (const option of rawOptions) {
                     // Option values are array items, never dictionary keys: coerce
                     // finite scalars to text instead of prototype-blocking them.
                     const coerced = coerceStringDefault(option);
-                    if (!coerced.ok || !coerced.value || coerced.value.length > MAX_OPTION_CHARS) return { ok: false, reason: `Unsupported option for input ${name}.` };
+                    if (!coerced.ok || !coerced.value || coerced.value.length > MAX_OPTION_CHARS) {
+                        return { ok: false, reason: `Unsupported option for input ${name}.` };
+                    }
                     if (!seen.has(coerced.value)) { seen.add(coerced.value); options.push(coerced.value); }
                 }
                 if (!options.length) return { ok: false, reason: `Choice input ${name} needs 1–${MAX_OPTIONS} options.` };
@@ -161,7 +167,7 @@
 
     function parseWorkflowYaml(text) {
         if (typeof text !== 'string' || !text) return { dispatchable: false, reason: 'Workflow file is empty.', inputs: [] };
-        if (text.length > MAX_YAML_BYTES) return { dispatchable: false, reason: 'Workflow file is too large.', inputs: [] };
+        if (text.length > Rules.MAX_WORKFLOW_FILE_BYTES) return { dispatchable: false, reason: 'Workflow file is too large.', inputs: [] };
         let parsed;
         try { parsed = safeLoadYaml(text); }
         catch { return { dispatchable: false, reason: 'Workflow file could not be parsed.', inputs: [] }; }
@@ -192,11 +198,8 @@
             }
             if (input.type === 'string' || input.type === 'environment') {
                 if (typeof raw !== 'string') { errors[input.name] = 'Enter text for this input.'; continue; }
-                // Preserve whitespace/UTF-8/multiline exactly; required means non-empty.
+                // Text is preserved exactly; fields are prefilled with defaults, so a cleared optional one is sent as ''.
                 if (input.required && raw === '') { errors[input.name] = 'This input is required.'; continue; }
-                // Optional empty uses repo default (omitted); explicitly cleared
-                // strings are prefilled with defaults so empty here means cleared.
-                if (raw === '' && !input.required) { payload[input.name] = ''; continue; }
                 payload[input.name] = raw;
             } else if (input.type === 'boolean') {
                 // Required false and optional false are both valid; never use HTML required.
@@ -234,9 +237,9 @@
     }
 
     function isPayloadTooLarge(ref, inputs) {
-        try { return JSON.stringify({ ref: String(ref), inputs: inputs || {} }).length > MAX_PAYLOAD_CHARS; }
+        try { return JSON.stringify({ ref: String(ref), inputs: inputs || {} }).length > Rules.MAX_PAYLOAD_CHARS; }
         catch { return true; }
     }
 
-    return { MAX_INPUTS, MAX_PAYLOAD_CHARS, MAX_YAML_BYTES, MAX_DESCRIPTION_CHARS, MAX_OPTIONS, MAX_OPTION_CHARS, SUPPORTED_TYPES, parseWorkflowYaml, validateDispatchValues, isPayloadTooLarge };
+    return { parseWorkflowYaml, validateDispatchValues, isPayloadTooLarge };
 });

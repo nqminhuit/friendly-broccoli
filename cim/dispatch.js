@@ -1,20 +1,13 @@
 (function (root, factory) {
-    const dispatch = factory();
-    if (typeof module !== 'undefined' && module.exports) module.exports = dispatch;
+    const node = typeof module !== 'undefined' && module.exports;
+    const dispatch = factory(node ? require('./github-rules.js') : root.CimGitHubRules);
+    if (node) module.exports = dispatch;
     root.CimDispatch = dispatch;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Rules) {
     const MAX_WORKFLOWS = 500;
     const UNCERTAIN_ACK = 'I checked GitHub; allow another request';
     const TEXTAREA_MIN_LINES = 2;
     const TEXTAREA_MAX_LINES = 10;
-
-    function safeGitHubUrl(value) {
-        try {
-            const url = new URL(String(value ?? ''));
-            if (url.protocol === 'https:' && url.origin === 'https://github.com' && !url.username && !url.password) return url.href;
-        } catch { /* Invalid URLs stay hidden. */ }
-        return '';
-    }
 
     function text(parent, tag, value, className) {
         const node = parent.ownerDocument.createElement(tag);
@@ -88,7 +81,7 @@
             if (!box) return;
             box.replaceChildren();
             if (!label) return;
-            const safe = safeGitHubUrl(href);
+            const safe = Rules.safeGitHubUrl(href);
             if (safe) {
                 const link = document.createElement('a');
                 link.href = safe;
@@ -353,7 +346,7 @@
             // A removed repo stays non-dispatchable even when the client object is shared.
             if (!profile.repos.includes(selection.repo)) { invalidateSchema('This repository is no longer in the selected profile.'); return; }
             if (workflowState !== 'active') { invalidateSchema('This workflow is disabled and cannot be started.'); return; }
-            if (workflowPath && !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(workflowPath)) { invalidateSchema('This workflow file path is unsupported.'); return; }
+            if (workflowPath && !Rules.isWorkflowPath(workflowPath)) { invalidateSchema('This workflow file path is unsupported.'); return; }
             const generation = ++state.generation;
             try { state.fileController?.abort(); } catch { /* Replace outstanding reads. */ }
             const fileController = new AbortController();
@@ -508,7 +501,10 @@
             const checked = Schema.validateDispatchValues(effective, values);
             showFieldErrors(checked.errors);
             if (!checked.ok) { setStatus('Fix the highlighted inputs before starting.', 'error'); return; }
-            if (Schema.isPayloadTooLarge(selection.ref, checked.inputs)) { setStatus('Workflow inputs exceed the 65535 character payload limit.', 'error'); return; }
+            if (Schema.isPayloadTooLarge(selection.ref, checked.inputs)) {
+                setStatus(`Workflow inputs exceed the ${Rules.MAX_PAYLOAD_CHARS} character payload limit.`, 'error');
+                return;
+            }
             const gateKey = gateKeyFor(selection, checked.inputs);
             if (state.uncertain.has(gateKey)) { setStatus('This exact request is uncertain. Check GitHub, then acknowledge to allow another request.', 'error'); return; }
             // Snapshot immutable target+PAT; recheck ownership before and after sending.
@@ -691,5 +687,5 @@
         return { open, close, handleHidden, handleProfileChange, _state: state };
     }
 
-    return { createDispatchController, safeGitHubUrl };
+    return { createDispatchController };
 });
