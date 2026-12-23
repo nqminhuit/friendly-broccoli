@@ -4,9 +4,9 @@ name: vtelex
 on:
   push:
     branches: [master]
-    paths: ["vtelex/**", ".github/workflows/vtelex.yml"]
+    paths: ["vtelex/**", ".github/workflows/vtelex.yml", ".github/workflows/release-extension.yml"]
   pull_request:
-    paths: ["vtelex/**", ".github/workflows/vtelex.yml"]
+    paths: ["vtelex/**", ".github/workflows/vtelex.yml", ".github/workflows/release-extension.yml"]
 
 permissions:
   contents: read
@@ -24,22 +24,8 @@ jobs:
   release:
     needs: test
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Publish the manifest version unless it is already released
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(jq -r .version vtelex/manifest.json)
-          tag="vtelex-v$version"
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag is already released"
-            exit 0
-          fi
-          (cd vtelex && zip -q ../vtelex.zip manifest.json ./*.js ./*.html -x '*.test.js')
-          gh release create "$tag" vtelex.zip --target "$GITHUB_SHA" --title "vtelex $version" \
-            --notes "Unzip and load unpacked in brave://extensions. See vtelex/README.md."
+    uses: ./.github/workflows/release-extension.yml
+    with:
+      name: vtelex
