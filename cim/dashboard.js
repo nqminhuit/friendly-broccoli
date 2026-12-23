@@ -12,8 +12,7 @@
     const RERUN_PENDING = 'Rerun requested—waiting for new attempt.';
     const RERUN_UNCERTAIN = 'Request may have been accepted; check GitHub before retrying.';
     const CANCEL_REQUESTED = 'Cancel requested';
-    const CANCEL_COOLDOWN_MS = 60000;
-    const { isAttemptAdvance: attemptAdvance, mergeRunMetadata: mergeRun } = globalThis.CimRunState;
+    const { isAttemptAdvance: attemptAdvance, mergeRunMetadata: mergeRun, rerunBlockReason, canCancel } = globalThis.CimRunState;
     const { ACTIVE_RUN_STATUSES: activeStates, safeGitHubUrl } = globalThis.CimGitHubRules;
     const state = {
         profiles: [],
@@ -345,7 +344,7 @@
                 cancelButton.dataset.focusKey = `${key}:cancel`;
                 cancelButton.setAttribute('aria-label', `Cancel run ${titleValue}`);
                 cancelButton.textContent = cancel?.inFlight ? 'Cancelling…' : 'Cancel';
-                cancelButton.disabled = Boolean(cancel) && (cancel.inFlight || Date.now() - cancel.at < CANCEL_COOLDOWN_MS);
+                cancelButton.disabled = !canCancel(run, cancel, Date.now());
                 cancelButton.addEventListener('click', () => cancelRun(item));
                 actions.append(cancelButton);
             }
@@ -530,11 +529,6 @@
             }
             panel.append(box);
         }
-        const failedJobs = jobs.some((job) => ['failure', 'timed_out'].includes(job.conclusion));
-        const created = Date.parse(item.run.created_at || ''),
-            tooOld = Number.isFinite(created) && Date.now() - created > 30 * 86400000;
-        const exhausted = Number(item.run.run_attempt) >= 51;
-        const active = activeStates.has(item.run.status);
         const key = runKey(item.profileId, item.repo, item.run);
         const tracked = state.pendingReruns.get(key);
         if (tracked && !detail.pending) {
@@ -553,17 +547,7 @@
             button.className = 'button quiet';
             button.textContent = label;
             button.dataset.focusKey = `${key}:${failedOnly ? 'failed' : 'all'}`;
-            const reason = tooOld
-                ? 'Runs older than 30 days cannot be rerun.'
-                : active
-                  ? 'This run is still active.'
-                  : exhausted
-                    ? 'GitHub allows at most 50 reruns.'
-                    : item.run.status !== COMPLETED
-                      ? 'Only completed runs can be rerun.'
-                      : failedOnly && item.run.conclusion !== 'failure' && item.run.conclusion !== 'timed_out' && !failedJobs
-                        ? 'No failed or timed-out jobs are available.'
-                        : '';
+            const reason = rerunBlockReason(run, { failedOnly, jobs, now: Date.now() });
             const blocked = Boolean(tracked) || detail.rerunBusy || detail.pending;
             button.disabled = Boolean(reason || blocked);
             if (reason || detail.pending || tracked) button.title = reason || 'Waiting for GitHub to confirm a new attempt.';
@@ -755,7 +739,8 @@
             detail.pending ||
             state.pendingReruns.has(key) ||
             !profile ||
-            document.visibilityState !== 'visible'
+            document.visibilityState !== 'visible' ||
+            rerunBlockReason(item.run, { failedOnly, jobs: detail.jobs, now: Date.now() })
         )
             return;
         const target = {
@@ -854,16 +839,7 @@
         const key = runKey(item.profileId, item.repo, item.run),
             profile = state.profiles.find((candidate) => candidate.id === item.profileId),
             live = state.runs.get(key)?.run;
-        if (
-            !profile ||
-            document.visibilityState !== 'visible' ||
-            !live ||
-            !activeStates.has(live.status) ||
-            state.pendingCancels.get(key)?.inFlight
-        )
-            return;
-        const pendingCancel = state.pendingCancels.get(key);
-        if (pendingCancel && Date.now() - pendingCancel.at < CANCEL_COOLDOWN_MS) return;
+        if (!profile || document.visibilityState !== 'visible' || !canCancel(live, state.pendingCancels.get(key), Date.now())) return;
         const warning = `Cancel this run?\n\n${profile.name} · ${item.repo}\n${live.name || live.display_title || 'Workflow run'} · ${live.head_branch || 'ref unavailable'} · #${live.run_number ?? '—'}\n\nSteps with if: always() still run before it stops.`;
         if (!confirm(warning)) return;
         const entry = clientFor(profile),
@@ -1221,11 +1197,7 @@
         const now = Date.now();
         const eligibleNow = profiles.some((profile) => {
             const entry = state.clients.get(profile.id);
-            return (
-                entry &&
-                entry.client.canRequest(now) &&
-                profile.repos.some((repo) => !entry.suspendedRepos.has(repoKey(repo)))
-            );
+            return entry && entry.client.canRequest(now) && profile.repos.some((repo) => !entry.suspendedRepos.has(repoKey(repo)));
         });
         const cooldowns = profiles
             .map((profile) => state.clients.get(profile.id)?.client)
@@ -1246,9 +1218,7 @@
         const gatedRepos = clients.reduce((count, entry) => count + entry.suspendedRepos.size, 0);
         const rateLimited = clients.some(({ client }) => client.retryAt > Date.now());
         const eligible = clients.some(
-            (entry) =>
-                entry.client.canRequest(Date.now()) &&
-                [...entry.repos].some((repo) => !entry.suspendedRepos.has(repo))
+            (entry) => entry.client.canRequest(Date.now()) && [...entry.repos].some((repo) => !entry.suspendedRepos.has(repo))
         );
         const allRepos = clients.reduce((count, entry) => count + entry.repos.size, 0);
         const monitorText = !enabled
