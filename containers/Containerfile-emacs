@@ -1,0 +1,26 @@
+FROM localhost/emacs-base:latest
+ARG INSTALL_PATH
+ARG WINDOW_SYSTEM
+RUN mkdir -p $INSTALL_PATH
+RUN ./autogen.sh
+RUN case "$WINDOW_SYSTEM" in \
+        x11) toolkit=--with-x-toolkit=gtk3 ;; \
+        wayland) toolkit=--with-pgtk ;; \
+        *) echo "unknown WINDOW_SYSTEM: '$WINDOW_SYSTEM'" >&2; exit 1 ;; \
+    esac && \
+    CFLAGS="-O3" ./configure \
+    --without-compress-install \
+    --with-tree-sitter \
+    --with-cairo \
+    --with-native-compilation=aot \
+    --with-rsvg \
+    "$toolkit" \
+    --prefix=$INSTALL_PATH
+RUN make -j$(nproc)
+RUN make install
+# A binary that cannot start must fail the build before it is pushed.
+RUN $INSTALL_PATH/bin/emacs --version
+
+FROM scratch
+ARG INSTALL_PATH
+COPY --from=0 $INSTALL_PATH/ /

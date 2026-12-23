@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       name:
-        description: 'Tool name (must match Containerfile-<name>)'
+        description: 'Image name; also selects Containerfile-<name> unless containerfile is set'
         type: string
         required: true
       version:
@@ -14,7 +14,13 @@ on:
       debian_version:
         description: 'Debian base image version'
         type: string
-        required: true
+        required: false
+        default: ''
+      containerfile:
+        description: 'File in containers/ (default: Containerfile-<name>)'
+        type: string
+        required: false
+        default: ''
       extra_build_args:
         description: 'Additional --build-arg flags'
         type: string
@@ -36,10 +42,10 @@ jobs:
       - name: Build ${{ inputs.name }} image
         run: >-
           podman build
-          --build-arg DEBIAN_VERSION=${{ inputs.debian_version }}
+          ${{ inputs.debian_version != '' && format('--build-arg DEBIAN_VERSION={0}', inputs.debian_version) || '' }}
           --build-arg VERSION=${{ inputs.version }}
           ${{ inputs.extra_build_args }}
-          -f containers/Containerfile-${{ inputs.name }}
+          -f containers/${{ inputs.containerfile || format('Containerfile-{0}', inputs.name) }}
           -t ${{ inputs.name }}:${{ inputs.version }}
 
       - name: Push ${{ inputs.name }} image to docker.io

@@ -86,6 +86,7 @@
         if (PAD) {
             enabled = !enabled;
             toast(enabled);
+            globalThis.vtelexOnMode?.(enabled);
             return;
         }
         chrome.storage.local.get(SITES, (r) => {
@@ -115,7 +116,8 @@
 
     // Handles Super+Space and Shift+Super+Space; returns whether the event was one of them.
     function onSuperSpace(e) {
-        if (e.code !== 'Space' || !e.metaKey || e.ctrlKey || e.altKey) return false;
+        // A page's scripted events must not flip the saved mode or open the pad.
+        if (!e.isTrusted || e.code !== 'Space' || !e.metaKey || e.ctrlKey || e.altKey) return false;
         e.preventDefault();
         e.stopPropagation();
         if (e.repeat) return true;
@@ -130,6 +132,7 @@
         const isField = target instanceof HTMLTextAreaElement
               || (target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type));
         if (isField) {
+            if (target.readOnly || target.disabled) return null;
             const caret = target.selectionStart;
             if (caret === null || caret !== target.selectionEnd) return null;
             return {

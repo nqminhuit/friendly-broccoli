@@ -7,7 +7,7 @@
     const CLOSER_RE = /^[ \t]*(?:[\])}>]+[;,]?|end|fi|done|esac|endif|endfor|endwhile|endfunction|end;|end,)[ \t]*$/;
     // Degenerate repetition at the end of a line (Tabby).
     const REPEAT_RES = [/(.{3,})\1{5,}$/, /(.{10,})\1{3,}$/];
-    const DEFAULTS = { nPrefix: 256, nSuffix: 64, maxPrefixChars: 12000, maxSuffixChars: 4000 };
+    const LIMITS = { nPrefix: 256, nSuffix: 64, maxPrefixChars: 12000, maxSuffixChars: 4000 };
 
     const isBlank = (s) => /^\s*$/.test(s);
     const sameLines = (a, b) => a.length === b.length && a.every((l, i) => l === b[i]);
@@ -27,9 +27,28 @@
         return nl >= 0 ? text.slice(0, nl + 1) : '';
     }
 
+    // The end of the text before the caret that buildContext can use. The cut is anchored to the caret's line, so
+    // typing on that line does not move the window's start.
+    function cutBefore(before, o = LIMITS) {
+        const bol = before.lastIndexOf('\n') + 1;
+        let nl = bol - 1;
+        for (let i = 0; i < o.nPrefix && nl >= 0; i++) nl = nl > 0 ? before.lastIndexOf('\n', nl - 1) : -1;
+        return before.slice(Math.max(0, bol - o.maxPrefixChars - 1, nl + 1));
+    }
+
+    // The start of the text after the caret that buildContext can use: the caret's whole line and the lines below.
+    function cutAfter(after, o = LIMITS) {
+        const eol = after.indexOf('\n');
+        if (eol < 0) return after;
+        let nl = eol;
+        for (let i = 0; i < o.nSuffix && nl >= 0; i++) nl = after.indexOf('\n', nl + 1);
+        const end = eol + o.maxSuffixChars + 2;
+        return after.slice(0, nl < 0 ? end : Math.min(end, nl + 1));
+    }
+
     // The /infill context for the caret at index caret of text, as ecoin-llama--context builds it.
     function buildContext(text, caret, options = {}) {
-        const o = { ...DEFAULTS, ...options };
+        const o = { ...LIMITS, ...options };
         const bol = text.lastIndexOf('\n', caret - 1) + 1;
         const nl = text.indexOf('\n', caret);
         const eol = nl < 0 ? text.length : nl;
@@ -40,7 +59,9 @@
         const aboveLines = text.slice(0, bol).split('\n').slice(0, -1).slice(-o.nPrefix);
         const above = aboveLines.map((l) => l + '\n').join('');
         const rest = nl < 0 ? '' : text.slice(eol + 1);
-        const next = rest === '' ? [] : rest.split('\n');
+        // Capped like the suffix, so a windowed text gives the same context as the whole one.
+        const near = rest.length > o.maxSuffixChars ? cutBottom(rest, o.maxSuffixChars).slice(0, -1) : rest;
+        const next = near === '' ? [] : near.split('\n').slice(0, o.nSuffix);
         let below = rest.split('\n').slice(0, o.nSuffix).join('\n');
         if (rest.split('\n').length > o.nSuffix) below += '\n';
         if (below && !below.endsWith('\n')) below += '\n';
@@ -115,6 +136,7 @@
         if (repeatsText(lines, ctx.textBefore, ctx.textAfter, ctx.next)) return null;
         lines = cutRepeats(lines);
         if (REPEAT_RES.some((re) => re.test(lines[lines.length - 1]))) return null;
+        // Kept in step with ecoin; unreachable from content.js, which never asks with text after the caret.
         if (/[^ \t]/.test(ctx.textAfter)) {
             let first = lines[0];
             const tail = ctx.textAfter.trim();
@@ -132,7 +154,7 @@
         return m ? m[0] : ghost;
     }
 
-    const api = { buildContext, postprocess, nextWord };
+    const api = { LIMITS, cutBefore, cutAfter, buildContext, postprocess, nextWord };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.bcoinInfill = api;
 })(globalThis);

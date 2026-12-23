@@ -3,7 +3,7 @@
 // characters shrinks it.
 (() => {
     'use strict';
-    const { buildContext, postprocess, nextWord } = globalThis.bcoinInfill;
+    const { LIMITS, cutBefore, cutAfter, buildContext, postprocess, nextWord } = globalThis.bcoinInfill;
     const SITES = 'sites';
     const SETTINGS = 'settings';
     const DEBOUNCE_MS = 300;
@@ -24,6 +24,8 @@
     // The visible suggestion: its field, the text before and after the caret when shown, and the remaining text.
     let ghost = null;
     let overlay = null;
+    // A visually hidden live region that tells screen readers about a new suggestion.
+    let announcer = null;
     let watcher = null;
     // Rich editors such as CKEditor 5 apply some typing themselves, without an input event, so their DOM is watched.
     let observed = null;
@@ -56,7 +58,11 @@
 
     function setEnabled(sites) {
         enabled = !!(sites && sites[SITE]);
-        if (!enabled) clear();
+        if (!enabled) {
+            clear();
+            if (announcer) announcer.host.remove();
+            announcer = null;
+        }
         report();
     }
 
@@ -123,14 +129,32 @@
         if (!overlay) {
             const host = document.createElement('div');
             host.setAttribute('data-bcoin', 'ghost');
+            // The ghost's copy of the field's text would otherwise be read twice.
+            host.setAttribute('aria-hidden', 'true');
             const box = document.createElement('div');
             host.attachShadow({ mode: 'open' }).append(box);
-            document.documentElement.append(host);
+            // Ahead of the live region, so the first [data-bcoin] element is the ghost.
+            document.documentElement.insertBefore(host, announcer && announcer.host.parentNode === document.documentElement ? announcer.host : null);
             overlay = { host, box };
         }
         Object.assign(overlay.box.style, { position: 'fixed', pointerEvents: 'none', zIndex: '2147483647', margin: '0' });
         return overlay.box;
     }
+
+    // Made before the request goes out: a live region added together with its text is often not announced.
+    function ensureAnnouncer() {
+        if (announcer && announcer.host.isConnected) return;
+        const host = document.createElement('div');
+        host.setAttribute('data-bcoin', 'live');
+        Object.assign(host.style, { position: 'fixed', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' });
+        const region = document.createElement('div');
+        region.setAttribute('role', 'status');
+        host.attachShadow({ mode: 'open' }).append(region);
+        document.documentElement.append(host);
+        announcer = { host, region };
+    }
+
+    const announce = (text) => { if (announcer) announcer.region.textContent = text; };
 
     const MIRRORED = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant', 'fontStretch', 'lineHeight',
                       'letterSpacing', 'wordSpacing', 'textIndent', 'textTransform', 'tabSize', 'textAlign', 'direction',
@@ -143,6 +167,12 @@
         return {
             el,
             multiline: true,
+            watchDom: false,
+            // What a redraw depends on besides the text: where the field is and how it is scrolled.
+            layout() {
+                const r = el.getBoundingClientRect();
+                return [r.left, r.top, r.width, r.height, el.clientWidth, el.scrollLeft, el.scrollTop].join();
+            },
             read() {
                 const c = el.selectionStart;
                 if (c === null || c !== el.selectionEnd) return null;
@@ -180,32 +210,84 @@
         };
     }
 
-    // The text of a DOM fragment, with a newline for <br> and between blocks. Nbsp becomes a space, and invisible
-    // format characters (zero-width spaces, CKEditor's word-joiner fillers) are dropped, since editors add and
-    // remove them while idle.
-    function fragmentText(frag) {
-        let s = '';
+    // Nbsp becomes a space, and invisible format characters (zero-width spaces, CKEditor's word-joiner fillers)
+    // are dropped, since editors add and remove them while idle.
+    const clean = (t) => t.replace(/\u00a0/g, ' ').replace(/\p{Cf}/gu, '');
+
+    // The editor's text before or after the caret, with a newline for <br> and between blocks. Walks outward from
+    // the caret and stops at what buildContext can use, so a long document costs no more than a short one.
+    function textAround(host, caret, back) {
+        const parts = [];
+        const maxLines = back ? LIMITS.nPrefix : LIMITS.nSuffix;
+        const maxFar = back ? LIMITS.maxPrefixChars : LIMITS.maxSuffixChars;
         let pendingBreak = false;
+        let lines = 0;
+        // Characters collected beyond the caret's line.
+        let far = 0;
+        const enough = () => lines > maxLines || far > maxFar;
+        const step = (n) => back ? n.previousSibling : n.nextSibling;
+        const add = (t) => {
+            const newlines = t.split('\n').length - 1;
+            if (lines) far += t.length;
+            else if (newlines) far = back ? t.lastIndexOf('\n') + 1 : t.length - t.indexOf('\n') - 1;
+            lines += newlines;
+            parts.push(t);
+        };
+        // A block boundary becomes a newline only between two texts, unless the earlier one already ends with one.
         const emit = (t) => {
-            if (pendingBreak && s && !s.endsWith('\n')) s += '\n';
+            if (pendingBreak && parts.length && !(back ? t : parts[parts.length - 1]).endsWith('\n')) add('\n');
             pendingBreak = false;
-            s += t;
+            add(t);
+        };
+        const text = (data) => {
+            const t = clean(data);
+            if (t) emit(t);
         };
         const walk = (n) => {
             if (n.nodeType === Node.TEXT_NODE) {
-                const t = n.data.replace(/\u00a0/g, ' ').replace(/\p{Cf}/gu, '');
-                if (t) emit(t);
+                text(n.data);
             } else if (n.nodeName === 'BR') {
                 emit('\n');
-            } else if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+            } else if (n.nodeType === Node.ELEMENT_NODE) {
                 const block = BLOCK_RE.test(n.nodeName);
                 if (block) pendingBreak = true;
-                for (const c of n.childNodes) walk(c);
+                run(back ? n.lastChild : n.firstChild);
                 if (block) pendingBreak = true;
             }
         };
-        walk(frag);
-        return s;
+        const run = (n) => {
+            for (; n && !enough(); n = step(n)) walk(n);
+        };
+        const { startContainer: node, startOffset: offset } = caret;
+        if (node.nodeType === Node.TEXT_NODE) text(back ? node.data.slice(0, offset) : node.data.slice(offset));
+        else run(node.childNodes[back ? offset - 1 : offset]);
+        for (let n = node; n !== host && !enough(); n = n.parentNode) {
+            if (BLOCK_RE.test(n.nodeName)) pendingBreak = true;
+            run(step(n));
+        }
+        return back ? cutBefore(parts.reverse().join('')) : cutAfter(parts.join(''));
+    }
+
+    // False when a scrolling ancestor of el, or el itself, has scrolled the caret rect out of view.
+    function inView(el, rect) {
+        const x = rect.left;
+        const y = rect.top + rect.height / 2;
+        let position = '';
+        for (let n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement || n.getRootNode().host) {
+            const cs = getComputedStyle(n);
+            // An absolutely positioned box is not clipped by static ancestors, nor a fixed one by any.
+            if (position === 'absolute' && cs.position === 'static') continue;
+            position = cs.position;
+            if (cs.display !== 'inline' && cs.display !== 'contents') {
+                const r = n.getBoundingClientRect();
+                const left = r.left + n.clientLeft;
+                const top = r.top + n.clientTop;
+                if (cs.overflowX !== 'visible' && (x < left - 1 || x > left + n.clientWidth + 1)) return false;
+                if (cs.overflowY !== 'visible' && (y < top || y > top + n.clientHeight)) return false;
+            }
+            if (position === 'fixed') break;
+        }
+        return true;
     }
 
     // A contenteditable editor: the text comes from the DOM around the selection, and the ghost is one line
@@ -216,19 +298,36 @@
             if (!sel || !sel.rangeCount || !sel.isCollapsed || !host.contains(sel.anchorNode)) return null;
             return sel.getRangeAt(0);
         };
+        // The caret's element, style and rect, or null without a caret.
+        const caretBox = () => {
+            const caret = caretRange();
+            if (!caret) return null;
+            const node = caret.startContainer.nodeType === Node.TEXT_NODE ? caret.startContainer.parentElement : caret.startContainer;
+            const cs = getComputedStyle(node);
+            let rect = caret.getClientRects()[0];
+            // An empty line has no caret rect, so use its block's content box.
+            if (!rect || (!rect.width && !rect.height)) {
+                const r = node.getBoundingClientRect();
+                const lineHeight = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.2;
+                rect = { left: r.left + parseFloat(cs.paddingLeft), top: r.top + parseFloat(cs.paddingTop), height: lineHeight };
+            }
+            return { node, cs, rect };
+        };
         return {
             el: host,
             multiline: false,
+            watchDom: true,
+            layout() {
+                const at = caretBox();
+                if (!at) return '';
+                const r = host.getBoundingClientRect();
+                return [r.left, r.top, r.width, r.height, host.scrollLeft, host.scrollTop,
+                        at.rect.left, at.rect.top, at.rect.height, inView(at.node, at.rect)].join();
+            },
             read() {
                 const caret = caretRange();
                 if (!caret) return null;
-                const head = document.createRange();
-                head.selectNodeContents(host);
-                head.setEnd(caret.startContainer, caret.startOffset);
-                const tail = document.createRange();
-                tail.selectNodeContents(host);
-                tail.setStart(caret.startContainer, caret.startOffset);
-                return { before: fragmentText(head.cloneContents()), after: fragmentText(tail.cloneContents()) };
+                return { before: textAround(host, caret, true), after: textAround(host, caret, false) };
             },
             // Slate and CKEditor take text only from beforeinput, which execCommand never fires; others take execCommand.
             insert(text) {
@@ -243,23 +342,16 @@
                 if (!handled) document.execCommand('insertText', false, text);
             },
             draw(g) {
-                const caret = caretRange();
-                if (!caret) return;
-                const node = caret.startContainer.nodeType === Node.TEXT_NODE ? caret.startContainer.parentElement : caret.startContainer;
-                const cs = getComputedStyle(node);
-                let rect = caret.getClientRects()[0];
-                // An empty line has no caret rect, so use its block's content box.
-                if (!rect || (!rect.width && !rect.height)) {
-                    const r = node.getBoundingClientRect();
-                    const lineHeight = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.2;
-                    rect = { left: r.left + parseFloat(cs.paddingLeft), top: r.top + parseFloat(cs.paddingTop), height: lineHeight };
-                }
+                const at = caretBox();
+                if (!at) return;
+                const { node, cs, rect } = at;
                 const hostRect = host.getBoundingClientRect();
                 const box = overlayBox();
                 Object.assign(box.style, {
                     left: `${rect.left}px`, top: `${rect.top}px`, height: `${rect.height}px`, lineHeight: `${rect.height}px`,
                     maxWidth: `${Math.max(0, hostRect.right - rect.left)}px`, overflow: 'hidden', whiteSpace: 'pre',
                     textOverflow: 'ellipsis', font: cs.font, letterSpacing: cs.letterSpacing, color: cs.color, opacity: '0.45',
+                    visibility: inView(node, rect) ? 'visible' : 'hidden',
                 });
                 const text = document.createElement('span');
                 text.setAttribute('data-ghost', '');
@@ -280,8 +372,8 @@
         for (let node = walker.previousNode(); node && length < PAGE_CONTEXT_CHARS; node = walker.previousNode()) {
             const parent = node.parentElement;
             if (!parent || SKIPPED_TAGS.has(parent.tagName) || parent.closest('[data-bcoin]')) continue;
-            const text = node.data.replace(/\u00a0/g, ' ').replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ');
-            if (!text.trim() || !parent.checkVisibility()) continue;
+            const text = clean(node.data).replace(/\s+/g, ' ');
+            if (!text.trim() || !parent.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
             let block = parent;
             while (block.parentElement && !BLOCK_RE.test(block.tagName)) block = block.parentElement;
             parts.unshift(block === lastBlock ? text : text + '\n');
@@ -305,6 +397,7 @@
         ghost = null;
         if (overlay) overlay.host.remove();
         overlay = null;
+        announce('');
         clearInterval(watcher);
         watcher = null;
     }
@@ -333,14 +426,20 @@
         return sameSpot(g.field.read(), g);
     }
 
+    function paint() {
+        ghost.field.draw(ghost);
+        ghost.layout = ghost.field.layout();
+    }
+
     function show(field, text, at) {
         clear();
         ghost = { field, before: at.before, after: at.after, text };
-        field.draw(ghost);
+        paint();
+        announce(text);
         // Pages can change the text without an input event, and fields move as they grow or scroll.
         watcher = setInterval(() => {
             if (!ghost || !snapshotHolds(ghost)) clear();
-            else ghost.field.draw(ghost);
+            else if (ghost.field.layout() !== ghost.layout) paint();
         }, WATCH_MS);
     }
 
@@ -353,6 +452,7 @@
     async function request(field) {
         if (!enabled) return;
         if (Date.now() < backoffUntil) return log('skip: backing off after a server error');
+        ensureAnnouncer();
         if (autocompleteOpen(field.el)) return log('skip: an autocomplete list is open', field.el);
         const at = field.read();
         if (!at) return log('skip: no caret, or a selection, in the field');
@@ -382,12 +482,14 @@
             content = res.content;
             remember(key, content);
             log('answer', JSON.stringify(content));
+            if (!enabled) return log('drop: switched off meanwhile');
             if (mine !== seq) return log('drop: a newer request replaced this one');
         }
         const now = field.read();
         if (!sameSpot(now, at)) return log('drop: the text changed meanwhile;', describeChange(at, now));
         let text = postprocess(content, ctx);
-        if (text && !field.multiline) text = text.split('\n')[0];
+        // A textarea's lines below would be drawn over, so with text there only the first line is offered.
+        if (text && (!field.multiline || /\S/.test(at.after))) text = text.split('\n')[0];
         if (!text || !/\S/.test(text)) return log('drop: nothing left after clean-up');
         log('show', JSON.stringify(text));
         show(field, text, at);
@@ -414,7 +516,7 @@
                 ? now.before.slice(g.before.length) : null;
             if (typed && g.text.startsWith(typed) && g.text.length > typed.length) {
                 ghost = { ...g, before: now.before, after: now.after, text: g.text.slice(typed.length) };
-                g.field.draw(ghost);
+                paint();
                 return;
             }
         } else if (pending && pending.el === field.el && sameSpot(now, pending.at)) {
@@ -426,7 +528,10 @@
 
     document.addEventListener('input', (e) => {
         const field = fieldFor(e.composedPath()[0]);
-        if (field) changed(field);
+        if (!field) return;
+        changed(field);
+        // Already read: drop the records of this keystroke's own DOM change, so it is not read again.
+        if (observed && observed.el === field.el) observed.observer.takeRecords();
     }, true);
 
     // Watches the focused rich editor, coalescing a burst of mutations into one check.
@@ -448,39 +553,43 @@
 
     document.addEventListener('focusin', (e) => {
         const field = fieldFor(e.composedPath()[0]);
-        if (field && !field.multiline) observe(field);
+        if (field && field.watchDom) observe(field);
     }, true);
 
     window.addEventListener('keydown', (e) => {
         // A field focused before bcoin loaded or was switched on never saw focusin.
         if (enabled && !ghost) {
             const field = fieldFor(e.composedPath()[0]);
-            if (field && !field.multiline) observe(field);
+            if (field && field.watchDom) observe(field);
         }
         if (!ghost) return;
         const target = e.composedPath()[0];
         if (target !== ghost.field.el && !ghost.field.el.contains(target)) return;
-        if (!snapshotHolds(ghost)) {
+        const plain = !e.altKey && !e.metaKey && !e.shiftKey;
+        const tab = e.key === 'Tab' && plain && !e.ctrlKey;
+        const word = e.key === 'ArrowRight' && plain && e.ctrlKey;
+        if (!tab && !word && e.key !== 'Escape') {
+            if (NAV_KEYS.has(e.key)) clear();
+            return;
+        }
+        // A ghost scrolled out of view must not go in unseen.
+        if (!snapshotHolds(ghost) || overlay.box.style.visibility === 'hidden') {
             clear();
             return;
         }
-        const plain = !e.altKey && !e.metaKey && !e.shiftKey;
         let accept = null;
-        if (e.key === 'Tab' && plain && !e.ctrlKey) {
+        if (tab) {
             if (autocompleteOpen(ghost.field.el)) {
                 clear();
                 return;
             }
             accept = ghost.text;
-        } else if (e.key === 'ArrowRight' && plain && e.ctrlKey) {
+        } else if (word) {
             accept = nextWord(ghost.text);
-        } else if (e.key === 'Escape') {
+        } else {
             e.preventDefault();
             e.stopImmediatePropagation();
             clear();
-            return;
-        } else {
-            if (NAV_KEYS.has(e.key)) clear();
             return;
         }
         e.preventDefault();
@@ -490,6 +599,6 @@
     }, true);
 
     for (const type of ['mousedown', 'focusout']) document.addEventListener(type, () => clear(), true);
-    document.addEventListener('scroll', () => { if (ghost) ghost.field.draw(ghost); }, true);
+    document.addEventListener('scroll', () => { if (ghost) paint(); }, true);
     window.addEventListener('resize', () => clear());
 })();

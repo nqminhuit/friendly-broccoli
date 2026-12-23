@@ -4,7 +4,7 @@
     root.CimSettings = settings;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
     const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-    const RESERVED = /(^|\/)(?:\.|\.\.|.*[?#])/;
+    const RESERVED = /(^|\/)\.{1,2}($|\/)/;
     const PROFILE_PREFIX = 'cimProfile:';
     const TOKEN_PREFIX = 'cimToken:';
     const LEGACY_KEYS = ['repositories', 'rememberToken', 'token'];
@@ -87,7 +87,9 @@
             const current = existing[localKey];
             const supplied = String(tokenInput || '').trim();
             const token = supplied || session[sessionKey] || (current?.rememberToken ? current.token : '') || '';
-            if (!token) throw new Error('A new profile requires a personal access token.');
+            if (!token) {
+                throw new Error(current ? 'This profile has no saved token; paste one.' : 'A new profile requires a personal access token.');
+            }
             if (!parsed.repos.length) throw new Error('Add at least one repository.');
             const record = { id: profileId, name: trimmedName, repos: parsed.repos, rememberToken: rememberToken === true };
             if (record.rememberToken) record.token = token;

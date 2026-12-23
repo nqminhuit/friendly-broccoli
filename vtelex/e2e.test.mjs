@@ -1,60 +1,32 @@
 // Loads the real extension into headless Chrome over CDP and types into a local page.
 // Run: node --test vtelex/e2e.test.mjs (skips when Chrome is missing; set CHROME to its path).
-import { test, before, after } from 'node:test';
+import { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CHROME, it, launchChrome, sleep, until } from '../test/chrome.mjs';
 
 const EXT = path.dirname(fileURLToPath(import.meta.url));
-const CHROME = [process.env.CHROME, '/opt/google/chrome/chrome', '/usr/bin/google-chrome'].find((p) => p && fs.existsSync(p));
-const CDP_PORT = 19432;
-const WEB_PORT = 19433;
-const SITE = `http://127.0.0.1:${WEB_PORT}/`;
-const OTHER_SITE = `http://localhost:${WEB_PORT}/`;
-const PAGE = '<!doctype html><body><input id=i><textarea id=t></textarea><div id=d contenteditable></div></body>';
+const PAGE = '<!doctype html><body><input id=i><textarea id=t></textarea><div id=d contenteditable></div>'
+    + '<input id=p type=password><input id=e type=email><input id=ro value=ko readonly>'
+    + '<iframe id=f src="/frame"></iframe></body>';
+const FRAME = '<!doctype html><body><input id=fi></body>';
 const FIELDS = ['#i', '#t', '#d'];
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-let chrome, server, ws, profile, extId, sw, page;
-let nextId = 0;
-const pending = new Map();
-
-function send(method, params = {}, sessionId) {
-    return new Promise((resolve) => {
-        const id = ++nextId;
-        pending.set(id, resolve);
-        ws.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-}
-
-async function evaluate(sessionId, expression) {
-    const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
-    if (r.result.exceptionDetails) throw new Error(r.result.exceptionDetails.exception.description);
-    return r.result.result.value;
-}
-
-async function attach(match) {
-    const { targetInfos } = (await send('Target.getTargets')).result;
-    const target = targetInfos.find(match);
-    return (await send('Target.attachToTarget', { targetId: target.targetId, flatten: true })).result.sessionId;
-}
+let browser, send, evaluate, attach, navigate, server, site, otherSite, sw, page, extId;
 
 const ACTIVE_TAB = '(await chrome.tabs.query({}))[0]';
 const toggle = () => evaluate(sw, `(async () => { await chrome.tabs.sendMessage(${ACTIVE_TAB}.id, { type: 'toggle' }, { frameId: 0 }); })()`);
 const badge = () => evaluate(sw, `(async () => chrome.action.getBadgeText({ tabId: ${ACTIVE_TAB}.id }))()`);
+const flashCount = () => evaluate(page, `[...document.body.children].filter((e) => !e.id).length`);
+const open = (url) => navigate(page, url);
 
-async function open(url) {
-    await send('Page.navigate', { url }, page);
-    await sleep(800);
-}
-
-// Types text into the field; \b is Backspace. Returns the field's text with non-breaking spaces as spaces.
-async function type(selector, text, session = page) {
-    await evaluate(session, `document.querySelector('${selector}').focus()`);
+// Types text into the field; \b is Backspace. root is the document the field is in (an iframe's, say).
+// Returns the field's text with non-breaking spaces as spaces.
+async function type(selector, text, session = page, root = 'document') {
+    const el = `${root}.querySelector('${selector}')`;
+    await evaluate(session, `${el}.focus()`);
     for (const ch of text) {
         if (ch === '\b') {
             await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, session);
@@ -65,61 +37,33 @@ async function type(selector, text, session = page) {
         await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, code, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0) }, session);
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch, code }, session);
     }
-    const value = await evaluate(session, `(e => e.tagName === 'DIV' ? e.innerText : e.value)(document.querySelector('${selector}'))`);
+    const value = await evaluate(session, `(e => e.tagName === 'DIV' ? e.innerText : e.value)(${el})`);
     return value.replace(/\u00a0/g, ' ');
 }
 
 before(async () => {
     if (!CHROME) return;
-    server = http.createServer((req, res) => { res.setHeader('content-type', 'text/html'); res.end(PAGE); }).listen(WEB_PORT);
-    profile = fs.mkdtempSync(path.join(os.tmpdir(), 'vtelex-e2e-'));
-    // Some runner images block Chrome's sandbox (AppArmor user namespaces), so CI runs without it.
-    const sandbox = process.env.CI ? ['--no-sandbox'] : [];
-    chrome = spawn(CHROME, ['--headless=new', `--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${profile}`,
-                            '--no-first-run', '--enable-unsafe-extension-debugging', ...sandbox, 'about:blank'],
-                   { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    chrome.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
-    let version;
-    for (let i = 0; i < 150 && !version && chrome.exitCode === null; i++) {
-        try { version = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json(); } catch { await sleep(200); }
-    }
-    if (!version) throw new Error(`Chrome did not start (exit ${chrome.exitCode}):\n${stderr}`);
-    ws = new WebSocket(version.webSocketDebuggerUrl);
-    await new Promise((r) => { ws.onopen = r; });
-    ws.onmessage = (m) => {
-        const d = JSON.parse(m.data);
-        if (pending.has(d.id)) { pending.get(d.id)(d); pending.delete(d.id); }
-    };
-    extId = (await send('Extensions.loadUnpacked', { path: EXT })).result.id;
-    await sleep(1000);
-    sw = await attach((t) => t.type === 'service_worker' && t.url.includes(extId));
+    server = http.createServer((req, res) => {
+        res.setHeader('content-type', 'text/html');
+        res.end(req.url === '/frame' ? FRAME : PAGE);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    site = `http://127.0.0.1:${port}/`;
+    otherSite = `http://localhost:${port}/`;
+    browser = await launchChrome({ extensions: [EXT] });
+    ({ send, evaluate, attach, navigate } = browser);
+    extId = browser.extensionIds[0];
+    sw = await browser.attachWorker(extId);
     page = await attach((t) => t.type === 'page');
-    await open(SITE);
+    await open(site);
 });
 
 after(async () => {
     if (!CHROME) return;
     if (server) server.close();
-    if (chrome && chrome.exitCode === null) {
-        const exited = new Promise((r) => chrome.once('exit', r));
-        // Not awaited: a wedged Chrome may never answer, and the kill below covers that.
-        if (ws && ws.readyState === WebSocket.OPEN) send('Browser.close');
-        else chrome.kill();
-        const killer = setTimeout(() => chrome.kill('SIGKILL'), 5000);
-        await exited;
-        clearTimeout(killer);
-    }
-    if (ws) ws.close();
-    // Helper processes can still be writing the profile; it is only a temp dir.
-    try {
-        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    } catch {
-        // Left for the OS to clean.
-    }
+    if (browser) await browser.close();
 });
-
-const it = (name, fn) => test(name, { skip: !CHROME && 'Chrome not found' }, fn);
 
 it('a new site starts in English', async () => {
     assert.equal(await badge(), 'EN');
@@ -128,11 +72,9 @@ it('a new site starts in English', async () => {
 
 it('toggling switches the site to Vietnamese and flashes the mode', async () => {
     await toggle();
-    await sleep(100);
-    assert.equal(await evaluate(page, `[...document.body.children].filter((e) => !e.id).length`), 1);
+    await until(async () => (await flashCount()) === 1, 'the mode flash');
     assert.equal(await badge(), 'VI');
-    await sleep(1500);
-    assert.equal(await evaluate(page, `[...document.body.children].filter((e) => !e.id).length`), 0);
+    await until(async () => (await flashCount()) === 0, 'the mode flash to end');
 });
 
 for (const selector of FIELDS) {
@@ -151,9 +93,9 @@ for (const selector of FIELDS) {
 }
 
 it('the mode is per site and remembered', async () => {
-    await open(SITE + 'again');
+    await open(site + 'again');
     assert.equal(await badge(), 'VI');
-    await open(OTHER_SITE);
+    await open(otherSite);
     assert.equal(await badge(), 'EN');
     assert.equal(await type('#i', 'tieengs'), 'tieengs');
 });
@@ -162,34 +104,33 @@ it('shortcuts saved on the options page apply', async () => {
     await open(`chrome-extension://${extId}/options.html`);
     assert.match(await evaluate(page, `document.getElementById('macros').value`), /ko = không/);
     await evaluate(page, `document.getElementById('macros').value += 'xyz = xin chào\\n'; document.getElementById('save').click()`);
-    await sleep(300);
-    assert.match(await evaluate(page, `document.getElementById('status').textContent`), /^Saved/);
-    await open(SITE);
+    await until(async () => /^Saved/.test(await evaluate(page, `document.getElementById('status').textContent`)), 'the save');
+    await open(site);
     assert.equal(await type('#i', 'xyz '), 'xin chào ');
 });
 
-async function superSpace(modifiers) {
+async function superSpace(modifiers, session = page) {
     const key = { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, modifiers };
-    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key }, page);
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, page);
-    await sleep(200);
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key }, session);
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, session);
 }
 
 const META = 4;
 const META_SHIFT = 12;
-const padTargets = async () => (await send('Target.getTargets')).result.targetInfos.filter((t) => t.type === 'page' && t.url.endsWith('/pad.html'));
+const padTargets = async () => (await send('Target.getTargets')).targetInfos.filter((t) => t.type === 'page' && t.url.endsWith('/pad.html'));
+const padReady = (pad) => until(() => evaluate(pad, `document.readyState === 'complete' && !!document.getElementById('pad')`).catch(() => false),
+                                'the pad to load');
 
 it('Super+Space flips the mode without typing a space', async () => {
-    await open(SITE + 'super');
+    await open(site + 'super');
     await toggle();
-    await sleep(100);
-    assert.equal(await badge(), 'EN');
+    await until(async () => (await badge()) === 'EN', 'the English badge');
     await evaluate(page, `document.querySelector('#i').value = ''; document.querySelector('#i').focus()`);
     await superSpace(META);
-    assert.equal(await badge(), 'VI');
+    await until(async () => (await badge()) === 'VI', 'the Vietnamese badge');
     assert.equal(await evaluate(page, `document.querySelector('#i').value`), '');
     await superSpace(META);
-    assert.equal(await badge(), 'EN');
+    await until(async () => (await badge()) === 'EN', 'the English badge again');
 });
 
 it('Shift+Super+Space opens the pad, which types Vietnamese and copies on Enter', async () => {
@@ -198,18 +139,124 @@ it('Shift+Super+Space opens the pad, which types Vietnamese and copies on Enter'
     await superSpace(META_SHIFT);
     assert.equal(await before, 'EN');
     assert.equal(await badge(), 'EN');
-    for (let i = 0; i < 20 && !(await padTargets()).length; i++) await sleep(100);
-    assert.equal((await padTargets()).length, 1);
+    await until(async () => (await padTargets()).length === 1, 'the pad window');
 
     const pad = await attach((t) => t.type === 'page' && t.url.endsWith('/pad.html'));
-    await sleep(300);
+    await padReady(pad);
     // The shortcut expands when Enter ends the word, so it is only in the copied text.
     assert.equal(await type('#pad', 'tieengs ko', pad), 'tiếng ko');
     // Headless clipboard access is unreliable, so the write is captured in storage instead.
     await evaluate(pad, `navigator.clipboard.writeText = async (text) => chrome.storage.local.set({ padTest: text })`);
+    // Enter closes the pad, so these may never be answered: they are not awaited.
+    send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, pad).catch(() => {});
+    send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, pad).catch(() => {});
+    await until(async () => (await padTargets()).length === 0, 'the pad to close');
+    assert.equal(await evaluate(sw, `(async () => (await chrome.storage.local.get('padTest')).padTest)()`), 'tiếng không');
+});
+
+async function setMode(vi) {
+    const want = vi ? 'VI' : 'EN';
+    if ((await badge()) !== want) await toggle();
+    await until(async () => (await badge()) === want, `the ${want} badge`);
+}
+
+async function openPad() {
+    await superSpace(META_SHIFT);
+    await until(async () => (await padTargets()).length === 1, 'the pad window');
+    const pad = await attach((t) => t.type === 'page' && t.url.endsWith('/pad.html'));
+    await padReady(pad);
+    return pad;
+}
+
+async function closePad(pad) {
+    // No keyUp, and not awaited: the keydown closes the window, so its answer may never come.
+    send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, pad).catch(() => {});
+    await until(async () => (await padTargets()).length === 0, 'the pad to close');
+}
+
+const padMode = (pad) => evaluate(pad, `document.getElementById('mode').textContent`);
+
+it('password and email fields are left alone in VI mode, text fields convert', async () => {
+    await open(site + 'fields');
+    await setMode(true);
+    assert.equal(await type('#p', 'tieengs'), 'tieengs');
+    assert.equal(await type('#e', 'tieengs'), 'tieengs');
+    assert.equal(await type('#i', 'tieengs'), 'tiếng');
+});
+
+it('read-only fields keep their text in VI mode', async () => {
+    await open(site + 'fields');
+    await setMode(true);
+    await evaluate(page, `(e => { e.focus(); e.setSelectionRange(e.value.length, e.value.length); })(document.querySelector('#ro'))`);
+    assert.equal(await type('#ro', 's '), 'ko');
+});
+
+it('Super+Space in a frame flips the site, and the pad keeps its own mode', async () => {
+    await open(site + 'with-frame');
+    await setMode(false);
+    const pad = await openPad();
+    await superSpace(META, pad);
+    await until(async () => (await padMode(pad)) === 'EN', 'the pad to show EN');
+    await evaluate(page, `(() => { const f = document.getElementById('f'); f.contentWindow.focus(); f.contentDocument.querySelector('#fi').focus(); })()`);
+    await superSpace(META);
+    await until(async () => (await badge()) === 'VI', 'the Vietnamese badge');
+    assert.equal(await type('#fi', 'tieengs', page, `document.getElementById('f').contentDocument`), 'tiếng');
+    assert.equal(await padMode(pad), 'EN');
+    await closePad(pad);
+});
+
+it('scripted key events neither flip the mode nor open the pad', async () => {
+    await open(site + 'fields');
+    await setMode(false);
+    const fire = (init) => evaluate(page, `document.querySelector('#i').dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify({ key: ' ', code: 'Space', bubbles: true, cancelable: true, ...init })}))`);
+    await fire({ metaKey: true });
+    await fire({ metaKey: true, shiftKey: true });
+    await sleep(500);
+    assert.equal(await badge(), 'EN');
+    assert.equal((await padTargets()).length, 0);
+});
+
+it('options: ignored shortcuts stay in the status, and reset only waits for Save', async () => {
+    await open(`chrome-extension://${extId}/options.html`);
+    const status = () => evaluate(page, `document.getElementById('status').textContent`);
+    const stored = () => evaluate(sw, `(async () => (await chrome.storage.local.get('macros')).macros ?? null)()`);
+    await evaluate(page, `document.getElementById('macros').value += 'k8 = x\\n'; document.getElementById('save').click()`);
+    await until(async () => /ignored k8/.test(await status()), 'the ignored-shortcut message');
+    await sleep(2500);
+    assert.match(await status(), /ignored k8/);
+    const saved = await stored();
+    assert.match(saved, /k8 = x/);
+
+    await evaluate(page, `document.getElementById('reset').click()`);
+    assert.equal(await evaluate(page, `document.getElementById('macros').value === vtelexMacros.DEFAULT_MACROS`), true);
+    assert.equal(await stored(), saved);
+
+    await evaluate(page, `document.getElementById('save').click()`);
+    await until(async () => (await stored()) === null, 'the defaults to be saved');
+});
+
+it('pad shows its mode, and Esc closes it without copying', async () => {
+    await open(site + 'fields');
+    const pad = await openPad();
+    assert.equal(await padMode(pad), 'VI');
+    await superSpace(META, pad);
+    await until(async () => (await padMode(pad)) === 'EN', 'the pad to show EN');
+    await evaluate(sw, `chrome.storage.local.remove('padCopy')`);
+    await evaluate(pad, `navigator.clipboard.writeText = async (t) => chrome.storage.local.set({ padCopy: t })`);
+    await type('#pad', 'abc', pad);
+    await closePad(pad);
+    assert.equal(await evaluate(sw, `(async () => (await chrome.storage.local.get('padCopy')).padCopy ?? null)()`), null);
+});
+
+it('a failed copy keeps the pad open with its text and says so', async () => {
+    await open(site + 'fields');
+    const pad = await openPad();
+    await evaluate(pad, `navigator.clipboard.writeText = async () => { throw new Error('denied'); }`);
+    assert.equal(await type('#pad', 'tieengs', pad), 'tiếng');
     await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, pad);
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, pad);
-    for (let i = 0; i < 30 && (await padTargets()).length; i++) await sleep(100);
-    assert.equal((await padTargets()).length, 0);
-    assert.equal(await evaluate(sw, `(async () => (await chrome.storage.local.get('padTest')).padTest)()`), 'tiếng không');
+    await until(() => evaluate(pad, `document.getElementById('copy-status').textContent`).then((t) => /Copy failed/.test(t)), 'the copy failure');
+    assert.equal((await padTargets()).length, 1);
+    assert.equal(await evaluate(pad, `document.getElementById('pad').value`), 'tiếng');
+    await closePad(pad);
 });

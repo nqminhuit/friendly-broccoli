@@ -1,4 +1,4 @@
-// Run: node --test tools/vtelex/telex.test.js
+// Run: node --test vtelex/telex.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { apply, convert, step, isValid } = require('./telex.js');
@@ -120,6 +120,38 @@ test('keep shows a shortcut start instead of the raw keys', () => {
     // Past the shortcut it restores as usual.
     assert.equal(type('ddcx', { keep }), 'ddcx');
 });
+
+// "uơ" after h, kh or th, "ươ" once a letter follows; other initials keep "uo"+w as "ươ".
+const UO_CASES = [
+    ['thuowr', 'thuở'],
+    ['thuorw', 'thuở'],
+    ['huow', 'huơ'],
+    ['khuow', 'khuơ'],
+    ['Thuowr', 'Thuở'],
+    ['THUOWR', 'THUỞ'],
+    ['thuowng', 'thương'],
+    ['thuowngf', 'thường'],
+    ['huowng', 'hương'],
+    ['huowu', 'hươu'],
+    ['thuowcj', 'thược'],
+    ['thuowjc', 'thược'],
+    ['nguowif', 'người'],
+    ['muowif', 'mười'],
+    ['dduowcj', 'được'],
+    ['buowms', 'bướm'],
+    ['uow', 'ươ'],
+    ['thuwow', 'thươ'],
+    ['huoww', 'huow'],
+    ['huowwn', 'huown'],
+    ['ngoeof', 'ngoèo'],
+    ['ngoaos', 'ngoáo'],
+    ['toongf', 'tồng'],
+    ['hoof', 'hồ'],
+];
+
+for (const [keys, want] of UO_CASES) {
+    test(`${keys} -> ${want} (uo and third vowel)`, () => assert.equal(type(keys), want));
+}
 
 test('isValid', () => {
     for (const w of ['tiếng', 'đường', 'quốc', 'gì', 'th', 'ư', 'khuyên']) assert.ok(isValid(w), w);

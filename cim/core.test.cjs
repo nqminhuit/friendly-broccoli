@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { parseRepositories, createSnapshotLoader, SettingsStore } = require('./settings.js');
 const { API_VERSION, GitHubClient, ApiError, paginationLinks } = require('./api.js');
-const { attemptNumber, isAttemptAdvance, mergeRunMetadata, shouldInvalidateJobs } = require('./run-state.js');
+const { attemptNumber, isAttemptAdvance, mergeRunMetadata } = require('./run-state.js');
 const { ForegroundMonitor, nextPollAt } = require('./monitor.js');
 
 test('repository input trims, deduplicates case-insensitively, and rejects unsafe syntax', () => {
@@ -13,6 +13,14 @@ test('repository input trims, deduplicates case-insensitively, and rejects unsaf
         repos: ['octo/one', 'team/repo-name'],
         errors: ['Line 4: enter owner/repository only (no URL, query, or path).', 'Line 5: enter owner/repository only (no URL, query, or path).', 'Line 6: enter owner/repository only (no URL, query, or path).']
     });
+});
+
+test('repository names may start with a dot, but dot-segment paths are refused', () => {
+    const accepted = parseRepositories('owner/.github\nowner/.dotfiles');
+    assert.deepEqual(accepted, { repos: ['owner/.github', 'owner/.dotfiles'], errors: [] });
+    const refused = parseRepositories('owner/.\nowner/..\n./repo\n../repo');
+    assert.deepEqual(refused.repos, []);
+    assert.equal(refused.errors.length, 4);
 });
 
 test('older storage snapshots cannot apply after a newer profile load', async () => {
@@ -52,6 +60,15 @@ test('profile storage isolates tokens and settings, keeps session-only default, 
     await store.deleteProfile(personal.id);
     assert.equal(session.values['cimToken:profile-1'], undefined);
     assert.equal(local.values['cimProfile:profile-1'], undefined);
+});
+
+test('saving a profile without a stored token asks for one, and a new profile says why it needs one', async () => {
+    let nextId = 0;
+    const store = new SettingsStore({ local: storageArea(), session: storageArea() }, { createId: () => `tokenless-${++nextId}` });
+    const saved = await store.saveProfile({ name: 'Solo', repos: ['acme/app'], tokenInput: 'pat', rememberToken: false });
+    await store.forgetToken(saved.id);
+    await assert.rejects(store.saveProfile({ id: saved.id, name: 'Solo', repos: ['acme/app'], tokenInput: '' }), (error) => error.message === 'This profile has no saved token; paste one.');
+    await assert.rejects(store.saveProfile({ name: 'Fresh', repos: ['acme/app'], tokenInput: '' }), (error) => error.message === 'A new profile requires a personal access token.');
 });
 
 test('legacy single profile migrates once and removes old PAT keys', async () => {
@@ -117,9 +134,45 @@ test('safe API URL, encoded path, fixed auth headers, and validated pagination',
     assert.equal(captured.options.headers.Accept, 'application/vnd.github+json');
     assert.equal(captured.options.headers['X-GitHub-Api-Version'], API_VERSION);
     await assert.rejects(client.request('https://evil.example/private'), /unsafe GitHub pagination URL/);
-    const links = paginationLinks('<https://api.github.com.evil.test/repos/a/b/actions/runs?page=2>; rel="next", <https://user:pass@api.github.com/repos/a/b/actions/runs?page=3>; rel="prev", <https://api.github.com/repos/a/b/actions/runs?page=2>; rel="next"', '/repos/a/b/actions/runs');
-    assert.equal(links.next, 'https://api.github.com/repos/a/b/actions/runs?page=2');
-    assert.equal(links.prev, undefined);
+});
+
+test('a repositories-id next link becomes the request own runs URL with per_page kept and the page applied', async () => {
+    const links = paginationLinks('<https://api.github.com/repositories/123/actions/runs?per_page=30&page=2>; rel="next"', 'https://api.github.com/repos/owner/repo/actions/runs?per_page=30');
+    assert.equal(links.next, 'https://api.github.com/repos/owner/repo/actions/runs?per_page=30&page=2');
+    const own = paginationLinks('<https://api.github.com/repos/owner/repo/actions/runs?page=3>; rel="next"', '/repos/owner/repo/actions/runs');
+    assert.equal(own.next, 'https://api.github.com/repos/owner/repo/actions/runs?page=3');
+});
+
+test('listRuns follows a repositories-id next link through a second listRuns call', async () => {
+    const seen = [];
+    const client = new GitHubClient({ fetchImpl: async (url) => {
+        seen.push(url);
+        if (seen.length === 1) return response(200, { total_count: 2, workflow_runs: [{ id: 1 }] }, { ETag: 'p1', Link: '<https://api.github.com/repositories/123/actions/runs?per_page=30&page=2>; rel="next"' });
+        return response(200, { total_count: 2, workflow_runs: [{ id: 2 }] }, { ETag: 'p2' });
+    } });
+    client.reset('token');
+    const first = await client.listRuns('owner', 'repo');
+    assert.equal(first.links.next, 'https://api.github.com/repos/owner/repo/actions/runs?per_page=30&page=2');
+    const second = await client.listRuns('owner', 'repo', { url: first.links.next });
+    assert.equal(second.runs[0].id, 2);
+    assert.equal(seen[1], 'https://api.github.com/repos/owner/repo/actions/runs?per_page=30&page=2');
+});
+
+test('each unsafe pagination link alone yields no next link', () => {
+    const request = 'https://api.github.com/repos/owner/repo/actions/runs?per_page=30';
+    const unsafe = [
+        'https://api.github.com.evil.test/repos/owner/repo/actions/runs?page=2',
+        'http://api.github.com/repos/owner/repo/actions/runs?page=2',
+        'https://user:pass@api.github.com/repos/owner/repo/actions/runs?page=2',
+        'https://api.github.com/repositories/123/actions/workflows?page=2',
+        'https://api.github.com/repos/other/repo/actions/runs?page=2',
+        'https://api.github.com/repos/owner/repo/actions/runs?per_page=30',
+        'https://api.github.com/repos/owner/repo/actions/runs?page=0&per_page=30',
+        'https://api.github.com/repos/owner/repo/actions/runs?page=abc',
+    ];
+    for (const link of unsafe) {
+        assert.deepEqual(paginationLinks(`<${link}>; rel="next"`, request), {}, link);
+    }
 });
 
 test('ETag request reuses 304 data and reset isolates credential cache', async () => {
@@ -302,21 +355,30 @@ test('foreground monitor coalesces manual refresh and schedules active runs only
     const manual = monitor.refresh();
     assert.equal(first, manual); assert.equal(calls, 0);
     await Promise.resolve(); assert.equal(calls, 1);
-    release({ runs: [{ status: 'in_progress' }] }); await first;
+    release({ runs: [{ status: 'in_progress' }], nextAt: monitor.nextPollAt(1, true, []) }); await first;
     assert.equal(timers.timers.size, 1);
     await timers.advance(9999); assert.equal(calls, 1);
     await timers.advance(1); await Promise.resolve(); assert.equal(calls, 2);
     monitor.stop();
 });
 
-test('hidden monitor pauses and aborts; resume starts immediately; reset invalidates stale cycle', async () => {
+test('a cycle result without nextAt or retryAt waits the idle interval, not the active cadence', async () => {
+    const timers = fakeTimers(); let calls = 0;
+    const monitor = new ForegroundMonitor({ cycle: () => { calls++; return { runs: [{ status: 'in_progress' }] }; }, setTimer: timers.setTimer, clearTimer: timers.clearTimer, now: timers.now });
+    await monitor.start();
+    assert.equal([...timers.timers.values()][0].at, 30000);
+    await timers.advance(29999); assert.equal(calls, 1);
+    await timers.advance(1); await Promise.resolve(); assert.equal(calls, 2);
+    monitor.stop();
+});
+
+test('hidden monitor pauses and aborts; resume starts immediately; stop aborts the running cycle', async () => {
     const timers = fakeTimers(); let visible = true, calls = 0, signals = [];
     const monitor = new ForegroundMonitor({ cycle: (signal) => { calls++; signals.push(signal); return new Promise(() => {}); }, isVisible: () => visible, setTimer: timers.setTimer, clearTimer: timers.clearTimer, now: timers.now });
     monitor.start(); await Promise.resolve();
     visible = false; monitor.pause(); assert.equal(signals[0].aborted, true);
     visible = true; monitor.resume(); await Promise.resolve(); assert.equal(calls, 2);
-    monitor.reset(); await Promise.resolve(); assert.equal(signals[1].aborted, true); assert.equal(calls, 3);
-    monitor.stop(); assert.equal(signals[2].aborted, true);
+    monitor.stop(); assert.equal(signals[1].aborted, true);
 });
 
 test('monitor accepts scheduler cooldowns and stops timers when every profile needs intervention', async () => {
@@ -343,6 +405,27 @@ test('poll cadence budgets eligible reads only and respects the earliest account
     assert.equal(nextPollAt(now, 1, false, [now + 12000]), now + 12000);
     assert.equal(nextPollAt(now, 0, false, [now + 12000]), now + 12000);
     assert.equal(nextPollAt(now, 0, false, []), 0);
+});
+
+test('poll cadence uses 10 s for active runs and 30 s when idle, widened to 2 s per eligible read', () => {
+    const now = 1000;
+    assert.equal(nextPollAt(now, 1, true, []), now + 10000);
+    assert.equal(nextPollAt(now, 1, false, []), now + 30000);
+    assert.equal(nextPollAt(now, 40, true, []), now + 80000);
+    assert.equal(nextPollAt(now, 40, false, []), now + 80000);
+});
+
+test('poll cadence honours custom fast and idle intervals', () => {
+    const now = 1000;
+    assert.equal(nextPollAt(now, 1, true, [], 5000, 20000), now + 5000);
+    assert.equal(nextPollAt(now, 1, false, [], 5000, 20000), now + 20000);
+    assert.equal(nextPollAt(now, 40, true, [], 5000, 20000), now + 80000);
+    const monitor = new ForegroundMonitor({ cycle: () => null, now: () => now, fastMs: 5000, idleMs: 20000 });
+    assert.equal(monitor.nextPollAt(1, true, []), now + 5000);
+    assert.equal(monitor.nextPollAt(1, false, []), now + 20000);
+    const defaults = new ForegroundMonitor({ cycle: () => null, now: () => now });
+    assert.equal(defaults.nextPollAt(1, true, []), now + 10000);
+    assert.equal(defaults.nextPollAt(1, false, []), now + 30000);
 });
 
 function toolbarChrome({ contexts, stored, created = { id: 11, windowId: 2 }, failFocusOnce = false }) {
@@ -495,7 +578,7 @@ test('unrelated profile credential reset never strands the other profile request
     assert.equal(postAuth, 'Bearer personal-pat');
 });
 
-test('run metadata merges monotonically and only real advances invalidate jobs', () => {
+test('run metadata merges monotonically and only real attempt advances are reported', () => {
     assert.equal(isAttemptAdvance(1, 2), true);
     assert.equal(isAttemptAdvance(2, 1), false);
     assert.equal(isAttemptAdvance(2, 2), false);
@@ -510,9 +593,6 @@ test('run metadata merges monotonically and only real advances invalidate jobs',
     const kept = mergeRunMetadata(known, lagging);
     assert.equal(kept.downgraded, true);
     assert.equal(kept.run.run_attempt, 2);
-    assert.equal(shouldInvalidateJobs(1, 2), true);
-    assert.equal(shouldInvalidateJobs(2, 1), false);
-    assert.equal(shouldInvalidateJobs(2, 2), false);
     // Pending exact-ID advance clears only when metadata proves a higher attempt.
     assert.equal(isAttemptAdvance(1, 2), true);
     assert.equal(isAttemptAdvance(1, 1), false);
@@ -566,3 +646,84 @@ test('cancelRun POSTs the exact cancel route, accepts 202 {}, and classifies fai
     mode = 'network';
     await assert.rejects(client.cancelRun('owner', 'repo', 8), (error) => error.kind === 'network' && error.ambiguous);
 });
+
+test('a fetch that never settles times out: GET is definite, a sent POST is uncertain, and the client recovers', async () => {
+    const timers = fakeTimers();
+    let hang = true;
+    const hangingFetch = (_url, options) => (hang
+        ? new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('aborted'))))
+        : Promise.resolve(runResponse([{ id: 3 }])));
+    const reader = new GitHubClient({ now: timers.now, setTimer: timers.setTimer, clearTimer: timers.clearTimer, timeoutMs: 15000, fetchImpl: hangingFetch });
+    reader.reset('token');
+    const get = reader.listRuns('a', 'b');
+    await settle();
+    await timers.advance(15000);
+    await assert.rejects(get, (error) => error.kind === 'network' && error.message === 'GitHub request timed out.' && error.ambiguous === false);
+    hang = false;
+    assert.equal((await reader.listRuns('a', 'b')).runs[0].id, 3);
+
+    hang = true;
+    const writer = new GitHubClient({ now: timers.now, setTimer: timers.setTimer, clearTimer: timers.clearTimer, timeoutMs: 15000, fetchImpl: hangingFetch });
+    writer.reset('token');
+    const post = writer.rerun('a', 'b', 1, false);
+    await settle();
+    await timers.advance(15000);
+    await assert.rejects(post, (error) => error.kind === 'network' && error.message === 'GitHub request timed out.' && error.ambiguous === true);
+    hang = false;
+    assert.equal((await writer.listRuns('a', 'b')).runs[0].id, 3);
+});
+
+test('rate limit message names the local time when refresh resumes', async () => {
+    const now = 100000;
+    const client = new GitHubClient({ now: () => now, fetchImpl: async () => response(429, { message: 'slow down' }, { 'Retry-After': '12' }) });
+    client.reset('token');
+    await assert.rejects(client.listRuns('a', 'b'), (error) => error.kind === 'rate-limit' && error.message === `GitHub rate limit reached; refresh resumes at ${new Date(now + 12000).toLocaleTimeString()}.`);
+});
+
+test('canRequest is false without a token, after a 401, and before retryAt', async () => {
+    let now = 100000, status = 429;
+    const client = new GitHubClient({ now: () => now, fetchImpl: async () => response(status, { message: 'slow down' }, status === 429 ? { 'Retry-After': '12' } : {}) });
+    assert.equal(client.canRequest(), false);
+    client.reset('token');
+    assert.equal(client.canRequest(), true);
+    await assert.rejects(client.listRuns('a', 'b'), (error) => error.kind === 'rate-limit');
+    assert.equal(client.canRequest(now + 11999), false);
+    assert.equal(client.canRequest(now + 12000), true);
+    client.reset('token'); status = 401;
+    await assert.rejects(client.listRuns('a', 'b'), (error) => error.kind === 'auth');
+    assert.equal(client.canRequest(), false);
+    client.reset('token');
+    assert.equal(client.canRequest(), true);
+});
+
+test('forgetRuns drops one repository run lists in any case and keeps its other cached reads', async () => {
+    const seen = [];
+    const client = new GitHubClient({ fetchImpl: async (url, options) => {
+        seen.push([url, options.headers['If-None-Match']]);
+        return response(200, { total_count: 0, workflow_runs: [], workflows: [], default_branch: 'main' }, { ETag: `"${url}"` });
+    } });
+    client.reset('token');
+    const reads = {
+        upper: () => client.listRuns('Owner', 'Repo'),
+        lower: () => client.listRuns('owner', 'repo'),
+        other: () => client.listRuns('owner', 'repo2'),
+        repo: () => client.getRepo('owner', 'repo'),
+        workflows: () => client.listWorkflows('owner', 'repo'),
+    };
+    for (const read of Object.values(reads)) await read();
+    client.forgetRuns('Owner/Repo');
+    const headers = {};
+    for (const [name, read] of Object.entries(reads)) {
+        await read();
+        headers[name] = seen[seen.length - 1][1];
+    }
+    assert.deepEqual(headers, {
+        upper: undefined,
+        lower: undefined,
+        other: `"https://api.github.com/repos/owner/repo2/actions/runs?per_page=30"`,
+        repo: `"https://api.github.com/repos/owner/repo"`,
+        workflows: `"https://api.github.com/repos/owner/repo/actions/workflows?per_page=100"`
+    });
+});
+
+function settle() { return new Promise((resolve) => setImmediate(resolve)); }
