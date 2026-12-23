@@ -179,7 +179,7 @@
             this.lastMutationAt = 0;
         }
         canRequest(now = this.now()) {
-            return !this.authInvalid && now >= this.retryAt;
+            return Boolean(this.token) && !this.authInvalid && now >= this.retryAt;
         }
         forgetRuns(repo) {
             const prefix = `/repos/${repo}/actions/runs`.toLocaleLowerCase('en-US');
