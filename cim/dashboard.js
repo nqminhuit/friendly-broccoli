@@ -358,9 +358,7 @@
         const messages = state.profiles.flatMap((profile) =>
             profile.repos.flatMap((repo) => {
                 const message = runStore.errors.get(profileKey(profile.id, repo));
-                if (!message) return [];
-                const paused = state.clients.get(profile.id)?.suspendedRepos.has(repoKey(repo));
-                return [`${profile.name} · ${repo}: ${message}${paused ? ` ${PAUSED_REPO}` : ''}`];
+                return message ? [`${profile.name} · ${repo}: ${message}`] : [];
             })
         );
         const errors = $('repo-errors');
@@ -1171,10 +1169,10 @@
         }
         return entry;
     }
-    // Automatic reads stop until Refresh, and the repository's error line says so.
+    // Automatic reads stop until Refresh. The error line says so until the retry has an answer, so it does not flicker.
     function pauseRepo(entry, profileId, repo, error) {
         entry.suspendedRepos.add(repoKey(repo));
-        runStore.errors.set(profileKey(profileId, repo), error.message);
+        runStore.errors.set(profileKey(profileId, repo), `${error.message} ${PAUSED_REPO}`);
     }
     // Guarded exact-ID poll of one tracked run; returns how many requests it made.
     async function pollRun(key, tracked, { signal, epoch }, { settle, notFound }) {
