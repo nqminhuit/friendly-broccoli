@@ -1,11 +1,10 @@
 // Talks to the llama.cpp server for the tabs (pages never see it), relays the per-site toggle,
 // and shows each tab's state on the badge.
-const SETTINGS = 'settings';
+importScripts('settings.js');
+const { KEY: SETTINGS, DEFAULT_SETTINGS, isLoopbackUrl } = globalThis.bcoinSettings;
 const TOGGLE_COMMAND = 'toggle-bcoin';
-const DEFAULT_SETTINGS = { url: 'http://127.0.0.1:8012', key: '', model: '', nPredict: 128, tMaxPredictMs: 250, debug: false, pageContext: false };
 // Loading or waking a model takes seconds; only a newer request cuts an older one short.
 const REQUEST_TIMEOUT_MS = 120000;
-const LOOPBACK_RE = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?\/?$/;
 const inflight = new Map();
 
 async function settings() {
@@ -27,7 +26,7 @@ function badge(tabId, text, color, title) {
 
 async function infill(tabId, ctx) {
     const s = await settings();
-    if (!LOOPBACK_RE.test(s.url)) throw new Error(`server URL must be http on 127.0.0.1 or localhost: ${s.url}`);
+    if (!isLoopbackUrl(s.url)) throw new Error(`server URL must be http on 127.0.0.1 or localhost: ${s.url}`);
     if (inflight.has(tabId)) inflight.get(tabId).abort();
     const controller = new AbortController();
     inflight.set(tabId, controller);
@@ -67,7 +66,7 @@ async function infill(tabId, ctx) {
 // What the options page shows for "Test connection".
 async function testConnection() {
     const s = await settings();
-    if (!LOOPBACK_RE.test(s.url)) return `URL must be http on 127.0.0.1 or localhost: ${s.url}`;
+    if (!isLoopbackUrl(s.url)) return `URL must be http on 127.0.0.1 or localhost: ${s.url}`;
     const base = s.url.replace(/\/$/, '');
     try {
         const health = await fetch(base + '/health', { signal: AbortSignal.timeout(5000) });
