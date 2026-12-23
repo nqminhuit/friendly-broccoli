@@ -5,6 +5,7 @@
     root.CimRunStore = store;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function ({ mergeRunMetadata }, { ACTIVE_RUN_STATUSES }) {
     const KEY_SEPARATOR = '\u0000';
+    const DISPATCH_LOOKUP_ATTEMPTS = 30;
     const repoKey = (repo) => repo.toLocaleLowerCase('en-US');
     const profileKey = (profileId, repo) => `${profileId}${KEY_SEPARATOR}${repoKey(repo)}`;
     const runKey = (profileId, repo, run) => `${profileKey(profileId, repo)}${KEY_SEPARATOR}${run.id}`;
@@ -73,6 +74,13 @@
             // The last jobs fetched were from the active run; a denied fetch is not retried.
             if (detail?.expanded && finished && !detail.permissionDenied) detail.refreshAfterAttempt = true;
             return { key, advanced, downgraded: false, finished };
+        }
+
+        // Fresh dispatch IDs 404 while GitHub converges: retry a bounded number of times without suspending the repository.
+        retryDispatch(key, tracked) {
+            const attempts = (tracked.attempts || 0) + 1;
+            if (attempts > DISPATCH_LOOKUP_ATTEMPTS) this.pendingDispatches.delete(key);
+            else this.pendingDispatches.set(key, { ...tracked, attempts });
         }
 
         removeRun(key) {

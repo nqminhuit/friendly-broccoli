@@ -807,7 +807,6 @@
             render();
         }
     }
-    const PIN_TRANSIENT_ATTEMPTS = 30;
     const DROPPED_RUNS_PER_CYCLE = 5;
 
     function pinOwned(profileId, repo, token) {
@@ -968,12 +967,6 @@
         if (run.status === COMPLETED) runStore.pendingDispatches.delete(key);
         else runStore.pendingDispatches.set(key, { ...tracked, attempts: 0 });
     }
-    // Fresh dispatch IDs 404 while GitHub converges: bounded transient retries without suspending the repository feed.
-    function retryDispatch(key, tracked) {
-        const attempts = (tracked.attempts || 0) + 1;
-        if (attempts > PIN_TRANSIENT_ATTEMPTS) runStore.pendingDispatches.delete(key);
-        else runStore.pendingDispatches.set(key, { ...tracked, attempts });
-    }
     // Active runs that fell off their repository's latest list and that nothing else in the cycle polls.
     function droppedRuns(listedRepos, listedRuns) {
         const unlisted = ([key, { profileId, repo, run }]) =>
@@ -1050,7 +1043,7 @@
         // Pending reruns and dispatches track exact-ID metadata independently of expansion/filter; jobs only while visible.
         const kinds = [
             { pending: runStore.pendingReruns, policy: { settle: settleRerun } },
-            { pending: runStore.pendingDispatches, policy: { settle: settleDispatch, notFound: retryDispatch } },
+            { pending: runStore.pendingDispatches, policy: { settle: settleDispatch, notFound: (key, tracked) => runStore.retryDispatch(key, tracked) } },
         ];
         const cycle = { signal, epoch: cycleEpoch };
         if (pageVisible()) {
