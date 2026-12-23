@@ -3,15 +3,25 @@
     if (typeof module !== 'undefined' && module.exports) module.exports = monitor;
     root.CimMonitor = monitor;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
-    const ACTIVE = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+    const FAST_MS = 10000;
+    const IDLE_MS = 30000;
 
-    function nextPollAt(now, eligibleRequests, active, cooldowns) {
-        const cadenceAt = eligibleRequests ? now + Math.max(active ? 10000 : 30000, Math.max(10000, eligibleRequests * 2000)) : 0;
+    function nextPollAt(now, eligibleRequests, active, cooldowns, fastMs = FAST_MS, idleMs = IDLE_MS) {
+        const cadenceAt = eligibleRequests ? now + Math.max(active ? fastMs : idleMs, eligibleRequests * 2000) : 0;
         return cadenceAt && cooldowns.length ? Math.min(cadenceAt, ...cooldowns) : cadenceAt || (cooldowns.length ? Math.min(...cooldowns) : 0);
     }
 
     class ForegroundMonitor {
-        constructor({ cycle, onCycle = () => {}, isVisible = () => true, setTimer = (...args) => globalThis.setTimeout(...args), clearTimer = (id) => globalThis.clearTimeout(id), now = () => Date.now(), fastMs = 10000, idleMs = 30000 }) {
+        constructor({
+            cycle,
+            onCycle = () => {},
+            isVisible = () => true,
+            setTimer = (...args) => globalThis.setTimeout(...args),
+            clearTimer = (id) => globalThis.clearTimeout(id),
+            now = () => Date.now(),
+            fastMs = FAST_MS,
+            idleMs = IDLE_MS,
+        }) {
             this.cycle = cycle;
             this.onCycle = onCycle;
             this.isVisible = isVisible;
@@ -45,7 +55,9 @@
             this.running = null;
         }
         resume() { if (this.enabled && this.isVisible()) return this.refresh(); }
-        reset() { this.generation++; this.pause(); this.running = null; return this.refresh(); }
+        nextPollAt(eligibleRequests, active, cooldowns) {
+            return nextPollAt(this.now(), eligibleRequests, active, cooldowns, this.fastMs, this.idleMs);
+        }
         refresh() {
             if (!this.enabled || !this.isVisible()) return Promise.resolve();
             if (this.running) return this.running;
@@ -58,9 +70,8 @@
                 if (generation !== this.generation || controller.signal.aborted) return;
                 this.onCycle(null, result);
                 if (result?.continueMonitoring === false) return;
-                const active = (result?.runs || []).some((run) => ACTIVE.has(run.status));
                 const explicitNext = Number(result?.nextAt || result?.retryAt || 0);
-                const next = explicitNext > 0 ? Math.max(this.now() + 1000, explicitNext) : this.now() + (active ? this.fastMs : this.idleMs);
+                const next = explicitNext > 0 ? Math.max(this.now() + 1000, explicitNext) : this.now() + this.idleMs;
                 this.timer = this.setTimer(() => { this.timer = null; void this.refresh(); }, Math.max(1000, next - this.now()));
             }).catch((error) => {
                 if (generation !== this.generation || controller.signal.aborted) return;
@@ -73,5 +84,5 @@
             return this.running;
         }
     }
-    return { ACTIVE, nextPollAt, ForegroundMonitor };
+    return { nextPollAt, ForegroundMonitor };
 });

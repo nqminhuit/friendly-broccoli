@@ -148,6 +148,50 @@ test('malformed base64 non-file and oversized workflow files are rejected', asyn
     }
 });
 
+test('workflow files above 1 MiB are refused by decoded content or declared size, and exactly 1 MiB is accepted', async () => {
+    const MIB = 1048576;
+    const fileClient = (data) => new GitHubClient({ fetchImpl: async () => response(200, { type: 'file', encoding: 'base64', path: '.github/workflows/ci.yml', ...data }, { 'content-type': 'application/json' }) });
+    const oversizedContent = Buffer.alloc(MIB + 1, 'a').toString('base64');
+    const undeclared = fileClient({ content: oversizedContent });
+    undeclared.reset('pat');
+    await assert.rejects(undeclared.getWorkflowFile('o', 'r', '.github/workflows/ci.yml', 'main'), /malformed workflow file/);
+    const declared = fileClient({ content: b64('small'), size: MIB + 1 });
+    declared.reset('pat');
+    await assert.rejects(declared.getWorkflowFile('o', 'r', '.github/workflows/ci.yml', 'main'), /malformed workflow file/);
+    const exact = fileClient({ content: Buffer.alloc(MIB, 'a').toString('base64'), size: MIB });
+    exact.reset('pat');
+    const file = await exact.getWorkflowFile('o', 'r', '.github/workflows/ci.yml', 'main');
+    assert.equal(file.text.length, MIB);
+    assert.equal(file.size, MIB);
+});
+
+test('workflow file 404 names the ref while other 404s keep the repository message', async () => {
+    const notFound = new GitHubClient({ fetchImpl: async () => response(404, { message: 'Not Found' }, { 'content-type': 'application/json' }) });
+    notFound.reset('pat');
+    await assert.rejects(notFound.getWorkflowFile('o', 'r', '.github/workflows/ci.yml', 'release-1'), (error) => error.kind === 'not-found' && error.message === 'Workflow file or ref not found (ref release-1).');
+    await assert.rejects(notFound.listRuns('o', 'r'), (error) => error.kind === 'not-found' && error.message === 'Repository is absent or inaccessible to this token.');
+});
+
+test('dispatch denials name Actions: write and quote GitHub, while 422 details are collapsed and cut', async () => {
+    const dispatchWith = (status, message) => {
+        const client = new GitHubClient({ fetchImpl: async () => response(status, { message }, { 'content-type': 'application/json' }) });
+        client.reset('pat');
+        return client.dispatchWorkflow('o', 'r', 3, { ref: 'main', inputs: {} });
+    };
+    await assert.rejects(dispatchWith(403, 'Resource not accessible by personal access token'), (error) => error.kind === 'permission' && error.message.includes('Actions: write') && error.message.endsWith('GitHub says: Resource not accessible by personal access token'));
+    await assert.rejects(dispatchWith(422, 'Ref   does\n not   exist'), (error) => error.message === 'GitHub returned an unexpected error (422). GitHub says: Ref does not exist' && error.ambiguous === false);
+    await assert.rejects(dispatchWith(422, 'x'.repeat(250)), (error) => error.message === `GitHub returned an unexpected error (422). GitHub says: ${'x'.repeat(200)}…`);
+});
+
+test('optional string inputs left empty are sent as empty text; required ones are refused', () => {
+    const optional = Schema.validateDispatchValues([{ name: 'note', type: 'string', required: false }], { note: '' });
+    assert.equal(optional.ok, true);
+    assert.equal(optional.inputs.note, '');
+    const required = Schema.validateDispatchValues([{ name: 'note', type: 'string', required: true }], { note: '' });
+    assert.equal(required.ok, false);
+    assert.equal(required.errors.note, 'This input is required.');
+});
+
 test('missing Contents permission surfaces without suspending run reads', async () => {
     const client = new GitHubClient({ fetchImpl: async (url) => {
         if (url.includes('/contents/')) return response(403, { message: 'Resource not accessible' }, { 'content-type': 'application/json' });
@@ -184,7 +228,7 @@ test('dispatch POST is paced serialized single-shot with JSON body and uncertain
     await assert.rejects(failing.dispatchWorkflow('o', 'r', 3, { ref: 'main', inputs: {} }), (error) => error.ambiguous === true);
     const denied = new GitHubClient({ fetchImpl: async () => response(403, { message: 'nope' }) });
     denied.reset('pat');
-    await assert.rejects(denied.dispatchWorkflow('o', 'r', 3, { ref: 'main', inputs: {} }), (error) => error.kind === 'permission' && /Actions: write/.test(error.message) && denied.authInvalid === false);
+    await assert.rejects(denied.dispatchWorkflow('o', 'r', 3, { ref: 'main', inputs: {} }), (error) => error.kind === 'permission' && error.message === 'GitHub denied this action. GitHub says: nope' && denied.authInvalid === false);
 });
 
 test('dispatch clears run-feed caches for its repository only', async () => {
@@ -202,25 +246,38 @@ test('dispatch clears run-feed caches for its repository only', async () => {
     assert.ok(remaining[0].includes('/repos/a/other/'));
 });
 
-test('real repository workflows accept legacy numeric defaults as text', () => {
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const expected = {
-        'alacritty.yml': [['version', 'string', 'v0.17.0'], ['debian_version', 'string', '13']],
-        'emacs.yml': [['version', 'string', '31.1'], ['tree_sitter_version', 'string', 'v0.26.13']],
-        'fd-container.yml': [['version', 'string', 'v10.4.2'], ['debian_version', 'string', '13']],
-        'fd.yml': [['version', 'string', 'v10.4.2'], ['ubuntu-version', 'string', '26.04']],
-        'ffmpeg.yml': [['version', 'string', 'n7.0.2'], ['debian_version', 'string', '13']],
-        'ripgrep-container.yml': [['version', 'string', '15.2.0'], ['debian_version', 'string', '13']],
-        'ripgrep.yml': [['version', 'string', '15.2.0'], ['ubuntu-version', 'string', '26.04']],
-        'tmux.yml': [['version', 'choice', '3.7c'], ['debian_version', 'string', '12']],
-    };
-    for (const [file, inputs] of Object.entries(expected)) {
-        const text = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', file), 'utf8');
-        const parsed = Schema.parseWorkflowYaml(text);
-        assert.equal(parsed.dispatchable, true, file);
-        assert.deepEqual(parsed.inputs.map((item) => [item.name, item.type, item.default]), inputs, file);
-    }
+test('legacy numeric, quoted, integer, and tag defaults are accepted as text', () => {
+    const yaml = [
+        'on:',
+        '  workflow_dispatch:',
+        '    inputs:',
+        '      emacs_version:',
+        '        default: 31.1',
+        '      debian_version:',
+        '        default: 13',
+        '      quoted_version:',
+        '        default: "26.04"',
+        '      tree_sitter_version:',
+        '        description: tag',
+        '        default: v0.26.13',
+        '      tmux_version:',
+        '        type: choice',
+        '        required: true',
+        '        options:',
+        '          - 3.7c',
+        '          - 13',
+        '        default: 13',
+    ].join('\n');
+    const parsed = Schema.parseWorkflowYaml(yaml);
+    assert.equal(parsed.dispatchable, true, parsed.reason);
+    assert.deepEqual(parsed.inputs.map((item) => [item.name, item.type, item.default]), [
+        ['emacs_version', 'string', '31.1'],
+        ['debian_version', 'string', '13'],
+        ['quoted_version', 'string', '26.04'],
+        ['tree_sitter_version', 'string', 'v0.26.13'],
+        ['tmux_version', 'choice', '13'],
+    ]);
+    assert.deepEqual(parsed.inputs[4].options, ['3.7c', '13']);
 });
 
 test('string defaults coerce finite scalars and typed meanings are preserved', () => {

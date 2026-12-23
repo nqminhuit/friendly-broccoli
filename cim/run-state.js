@@ -1,8 +1,14 @@
 (function (root, factory) {
-    const state = factory();
+    const node = typeof module !== 'undefined' && module.exports;
+    const state = factory(node ? require('./github-rules.js') : root.CimGitHubRules);
     if (typeof module !== 'undefined' && module.exports) module.exports = state;
     root.CimRunState = state;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function ({ ACTIVE_RUN_STATUSES }) {
+    const CANCEL_COOLDOWN_MS = 60000;
+    const RERUN_WINDOW_MS = 30 * 86400000;
+    // The first run plus GitHub's 50 reruns.
+    const MAX_RUN_ATTEMPT = 51;
+    const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out']);
     function attemptNumber(value) {
         if (value === null || value === undefined) return null;
         if (typeof value === 'string' && value.trim() === '') return null;
@@ -30,8 +36,20 @@
         }
         return { run: { ...current, ...incoming }, advanced: isAttemptAdvance(previous, next), downgraded: false };
     }
-    function shouldInvalidateJobs(previousAttempt, nextAttempt) {
-        return isAttemptAdvance(previousAttempt, nextAttempt);
+    // Why GitHub would refuse this rerun, or '' when it is allowed.
+    function rerunBlockReason(run, { failedOnly = false, jobs = [], now }) {
+        const created = Date.parse(run.created_at || '');
+        if (Number.isFinite(created) && now - created > RERUN_WINDOW_MS) return 'Runs older than 30 days cannot be rerun.';
+        if (ACTIVE_RUN_STATUSES.has(run.status)) return 'This run is still active.';
+        if (Number(run.run_attempt) >= MAX_RUN_ATTEMPT) return 'GitHub allows at most 50 reruns.';
+        if (run.status !== 'completed') return 'Only completed runs can be rerun.';
+        const failed = FAILED_CONCLUSIONS.has(run.conclusion) || jobs.some((job) => FAILED_CONCLUSIONS.has(job.conclusion));
+        return failedOnly && !failed ? 'No failed or timed-out jobs are available.' : '';
     }
-    return { attemptNumber, isAttemptAdvance, mergeRunMetadata, shouldInvalidateJobs };
+    // A sent cancel may be repeated after a minute, never while it is still in flight.
+    function canCancel(run, pendingCancel, now) {
+        if (!ACTIVE_RUN_STATUSES.has(run?.status)) return false;
+        return !pendingCancel || (!pendingCancel.inFlight && now - pendingCancel.at >= CANCEL_COOLDOWN_MS);
+    }
+    return { attemptNumber, isAttemptAdvance, mergeRunMetadata, rerunBlockReason, canCancel };
 });
