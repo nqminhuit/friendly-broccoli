@@ -572,7 +572,8 @@
             if (NAV_KEYS.has(e.key)) clear();
             return;
         }
-        if (!snapshotHolds(ghost)) {
+        // A ghost scrolled out of view must not go in unseen.
+        if (!snapshotHolds(ghost) || overlay.box.style.visibility === 'hidden') {
             clear();
             return;
         }
