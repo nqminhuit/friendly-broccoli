@@ -3,7 +3,7 @@
 // characters shrinks it.
 (() => {
     'use strict';
-    const { buildContext, postprocess, nextWord } = globalThis.bcoinInfill;
+    const { LIMITS, cutBefore, cutAfter, buildContext, postprocess, nextWord } = globalThis.bcoinInfill;
     const SITES = 'sites';
     const SETTINGS = 'settings';
     const DEBOUNCE_MS = 300;
@@ -180,32 +180,62 @@
         };
     }
 
-    // The text of a DOM fragment, with a newline for <br> and between blocks. Nbsp becomes a space, and invisible
-    // format characters (zero-width spaces, CKEditor's word-joiner fillers) are dropped, since editors add and
-    // remove them while idle.
-    function fragmentText(frag) {
-        let s = '';
+    // Nbsp becomes a space, and invisible format characters (zero-width spaces, CKEditor's word-joiner fillers)
+    // are dropped, since editors add and remove them while idle.
+    const clean = (t) => t.replace(/\u00a0/g, ' ').replace(/\p{Cf}/gu, '');
+
+    // The editor's text before or after the caret, with a newline for <br> and between blocks. Walks outward from
+    // the caret and stops at what buildContext can use, so a long document costs no more than a short one.
+    function textAround(host, caret, back) {
+        const parts = [];
+        const maxLines = back ? LIMITS.nPrefix : LIMITS.nSuffix;
+        const maxFar = back ? LIMITS.maxPrefixChars : LIMITS.maxSuffixChars;
         let pendingBreak = false;
+        let lines = 0;
+        // Characters collected beyond the caret's line.
+        let far = 0;
+        const enough = () => lines > maxLines || far > maxFar;
+        const step = (n) => back ? n.previousSibling : n.nextSibling;
+        const add = (t) => {
+            const newlines = t.split('\n').length - 1;
+            if (lines) far += t.length;
+            else if (newlines) far = back ? t.lastIndexOf('\n') + 1 : t.length - t.indexOf('\n') - 1;
+            lines += newlines;
+            parts.push(t);
+        };
+        // A block boundary becomes a newline only between two texts, unless the earlier one already ends with one.
         const emit = (t) => {
-            if (pendingBreak && s && !s.endsWith('\n')) s += '\n';
+            if (pendingBreak && parts.length && !(back ? t : parts[parts.length - 1]).endsWith('\n')) add('\n');
             pendingBreak = false;
-            s += t;
+            add(t);
+        };
+        const text = (data) => {
+            const t = clean(data);
+            if (t) emit(t);
         };
         const walk = (n) => {
             if (n.nodeType === Node.TEXT_NODE) {
-                const t = n.data.replace(/\u00a0/g, ' ').replace(/\p{Cf}/gu, '');
-                if (t) emit(t);
+                text(n.data);
             } else if (n.nodeName === 'BR') {
                 emit('\n');
-            } else if (n.nodeType === Node.ELEMENT_NODE || n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
+            } else if (n.nodeType === Node.ELEMENT_NODE) {
                 const block = BLOCK_RE.test(n.nodeName);
                 if (block) pendingBreak = true;
-                for (const c of n.childNodes) walk(c);
+                run(back ? n.lastChild : n.firstChild);
                 if (block) pendingBreak = true;
             }
         };
-        walk(frag);
-        return s;
+        const run = (n) => {
+            for (; n && !enough(); n = step(n)) walk(n);
+        };
+        const { startContainer: node, startOffset: offset } = caret;
+        if (node.nodeType === Node.TEXT_NODE) text(back ? node.data.slice(0, offset) : node.data.slice(offset));
+        else run(node.childNodes[back ? offset - 1 : offset]);
+        for (let n = node; n !== host && !enough(); n = n.parentNode) {
+            if (BLOCK_RE.test(n.nodeName)) pendingBreak = true;
+            run(step(n));
+        }
+        return back ? cutBefore(parts.reverse().join('')) : cutAfter(parts.join(''));
     }
 
     // A contenteditable editor: the text comes from the DOM around the selection, and the ghost is one line
@@ -222,13 +252,7 @@
             read() {
                 const caret = caretRange();
                 if (!caret) return null;
-                const head = document.createRange();
-                head.selectNodeContents(host);
-                head.setEnd(caret.startContainer, caret.startOffset);
-                const tail = document.createRange();
-                tail.selectNodeContents(host);
-                tail.setStart(caret.startContainer, caret.startOffset);
-                return { before: fragmentText(head.cloneContents()), after: fragmentText(tail.cloneContents()) };
+                return { before: textAround(host, caret, true), after: textAround(host, caret, false) };
             },
             // Slate and CKEditor take text only from beforeinput, which execCommand never fires; others take execCommand.
             insert(text) {
@@ -280,7 +304,7 @@
         for (let node = walker.previousNode(); node && length < PAGE_CONTEXT_CHARS; node = walker.previousNode()) {
             const parent = node.parentElement;
             if (!parent || SKIPPED_TAGS.has(parent.tagName) || parent.closest('[data-bcoin]')) continue;
-            const text = node.data.replace(/\u00a0/g, ' ').replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ');
+            const text = clean(node.data).replace(/\s+/g, ' ');
             if (!text.trim() || !parent.checkVisibility()) continue;
             let block = parent;
             while (block.parentElement && !BLOCK_RE.test(block.tagName)) block = block.parentElement;
@@ -427,7 +451,10 @@
 
     document.addEventListener('input', (e) => {
         const field = fieldFor(e.composedPath()[0]);
-        if (field) changed(field);
+        if (!field) return;
+        changed(field);
+        // Already read: drop the records of this keystroke's own DOM change, so it is not read again.
+        if (observed && observed.el === field.el) observed.observer.takeRecords();
     }, true);
 
     // Watches the focused rich editor, coalescing a burst of mutations into one check.
