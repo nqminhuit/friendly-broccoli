@@ -177,3 +177,16 @@ test('runKey and profileKey keep profile, repository, and run apart', () => {
     assert.equal(runKey('p1', 'A/B', { id: 1 }), runKey('p1', 'a/b', { id: 1 }));
     assert.notEqual(profileKey('p1', 'a/b'), profileKey('p2', 'a/b'));
 });
+
+test('retryDispatch counts attempts, keeps the entry for 30 attempts and drops it on the 31st', () => {
+    const store = new RunStore();
+    const key = runKey('p1', 'acme/app', { id: 79 });
+    let tracked = { runId: 79, at: 1 };
+    for (let attempt = 1; attempt <= 30; attempt++) {
+        store.retryDispatch(key, tracked);
+        tracked = store.pendingDispatches.get(key);
+        assert.deepEqual(tracked, { runId: 79, at: 1, attempts: attempt }, `attempt ${attempt}`);
+    }
+    store.retryDispatch(key, tracked);
+    assert.equal(store.pendingDispatches.has(key), false);
+});

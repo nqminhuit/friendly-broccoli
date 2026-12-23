@@ -49,11 +49,58 @@ const statusMenuScript = (mode, statuses) => `(() => { const menu = document.que
 const setStatusMenu = (mode, statuses) => evaluate(statusMenuScript(mode, statuses));
 const statusSummary = () => evaluate(`document.querySelector('#status-menu summary').textContent`);
 const runListText = () => evaluate(`document.querySelector('#run-list').textContent`);
+// Search is debounced; Enter flushes it at once, so the next assertion sees the result.
+const setSearch = (value) => evaluate(`(() => { const input = document.querySelector('#search'); input.value = ${JSON.stringify(value)}; input.dispatchEvent(new Event('input', {bubbles: true})); input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); })()`);
+const pick = (selector, text) => evaluate(`(() => { const s = document.querySelector(${JSON.stringify(selector)}); s.value = [...s.options].find((o) => o.text === ${JSON.stringify(text)}).value; s.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+const visibleAgain = () => evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange'))`);
+const hideDashboard = () => evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'hidden'}); document.dispatchEvent(new Event('visibilitychange'))`);
+const countPosts = (path) => evaluate(`globalThis.__cimRequests.filter((x) => x.method === 'POST' && x.url.includes(${JSON.stringify(path)})).length`);
+const countAuth = (auth) => evaluate(`globalThis.__cimRequests.filter((x) => x.auth === ${JSON.stringify(auth)}).length`);
+const countUrl = (fragment) => evaluate(`globalThis.__cimRequests.filter((x) => x.method === 'GET' && x.url.includes(${JSON.stringify(fragment)})).length`);
+// Repository fixtures: the mock answers GET requests for a repository from globalThis.__repos, keyed by lowercase owner/name.
+const setFixture = (repo, fixture) => evaluate(`globalThis.__repos[${JSON.stringify(repo.toLowerCase())}] = ${JSON.stringify(fixture)}`);
+const patchFixture = (repo, script) => evaluate(`(() => { const fixture = globalThis.__repos[${JSON.stringify(repo.toLowerCase())}]; ${script} })()`);
+const clearFixture = (repo) => evaluate(`delete globalThis.__repos[${JSON.stringify(repo.toLowerCase())}]`);
+// Recent timestamps keep reruns inside GitHub's 30-day window.
+function fixtureRun(id, repo, extra = {}) {
+    const created = new Date(Date.now() - 3_600_000).toISOString();
+    return { id, name: 'Fixture CI', display_title: `Fixture run ${id}`, head_branch: 'main', status: 'completed', conclusion: 'success', run_number: id, run_attempt: 1, event: 'push', actor: { login: 'ci' }, created_at: created, updated_at: created, run_started_at: created, html_url: `https://github.com/${repo}/actions/runs/${id}`, ...extra };
+}
+// Saves a profile through Settings and waits until the dashboard lists it.
+async function addProfile(name, repos, token) {
+    await evaluate(`window.confirm = () => true; document.querySelector('#settings-open').click(); document.querySelector('#profile-new').click(); document.querySelector('#profile-name').value = ${JSON.stringify(name)}; document.querySelector('#repositories').value = ${JSON.stringify(repos)}; document.querySelector('#token').value = ${JSON.stringify(token)}; document.querySelector('#settings-form').requestSubmit()`);
+    await waitFor(`!document.querySelector('#settings-dialog').open && [...document.querySelectorAll('#profile-filter option')].some((o) => o.text === ${JSON.stringify(name)})`);
+}
+// Removes a profile through Settings; its runs and errors leave the dashboard with it.
+async function removeProfile(name) {
+    await evaluate(`window.confirm = () => true; document.querySelector('#settings-open').click(); var select = document.querySelector('#profile-select'); select.value = [...select.options].find((o) => o.text.startsWith(${JSON.stringify(name + ' ·')})).value; select.dispatchEvent(new Event('change', {bubbles: true})); document.querySelector('#profile-delete').click()`);
+    await waitFor(`![...document.querySelectorAll('#profile-filter option')].some((o) => o.text === ${JSON.stringify(name)})`);
+    await evaluate(`if (document.querySelector('#settings-dialog').open) document.querySelector('#settings-close').click()`);
+}
+// Puts the dashboard back to unfiltered, visible state between tests.
+async function resetView() {
+    await visibleAgain();
+    await setSearch('');
+    for (const id of ['#profile-filter', '#repo-filter', '#workflow-filter', '#branch-filter']) await evaluate(`(() => { const s = document.querySelector('${id}'); s.value = 'all'; s.dispatchEvent(new Event('change', {bubbles: true})); })()`);
+    await setStatusMenu('show', []);
+}
+// Resolves only once the reloaded document has run its deferred scripts; the old page never counts.
+async function reload() {
+    await evaluate(`globalThis.__beforeReload = true`);
+    await send('Page.reload', {}, pageSession);
+    const until = Date.now() + 7000;
+    while (Date.now() < until) {
+        if (await evaluate(`typeof globalThis.__beforeReload === 'undefined' && document.readyState === 'complete' && typeof CimSettingsDialog === 'object'`).catch(() => false)) return;
+        await sleep(50);
+    }
+    throw new Error('Timed out waiting for the reloaded dashboard');
+}
 
 async function waitFor(expression, timeout = 7000) {
     const until = Date.now() + timeout;
     while (Date.now() < until) {
-        if (await evaluate(expression)) return;
+        // Evaluation can fail while a document is still loading; keep polling until the deadline.
+        if (await evaluate(expression).catch(() => false)) return;
         await sleep(50);
     }
     let diag = 'unavailable';
@@ -110,6 +157,30 @@ before(async () => {
       globalThis.__dispatchFlaky = false;
       globalThis.__dispatchFlakyUsed = false;
       globalThis.__dispatchRunId = 77;
+      globalThis.__repos = {};
+      const fixtureJson = (status, body, headers) => new Response(JSON.stringify(body), {status, headers: Object.assign({'content-type':'application/json'}, headers || {})});
+      // Fixture fields: id, pages (page -> run ids), runs (id -> run), jobs (id -> jobs), status, failPage, retryAfter, delayMs, started, answered.
+      const fixtureResponse = async (fx, url) => {
+        const parsed = new URL(url), parts = parsed.pathname.split('/'), page = Number(parsed.searchParams.get('page') || '1');
+        fx.started = (fx.started || 0) + 1;
+        if (fx.delayMs) await new Promise((resolve) => setTimeout(resolve, fx.delayMs));
+        fx.answered = (fx.answered || 0) + 1;
+        if (fx.status && (!fx.failPage || fx.failPage === page)) return fixtureJson(fx.status, {message: fx.message || (fx.status === 404 ? 'Not Found' : 'Forbidden')}, fx.retryAfter ? {'Retry-After': String(fx.retryAfter)} : {});
+        if (parts.length === 4) return fixtureJson(200, {default_branch: 'main'});
+        if (parts[4] !== 'actions' || parts[5] !== 'runs') return fixtureJson(404, {message: 'Not Found'});
+        if (parts.length === 6) {
+          const headers = {};
+          if (fx.pages && fx.pages[page + 1]) headers.Link = '<https://api.github.com/repositories/' + (fx.id || 1) + '/actions/runs?per_page=30&page=' + (page + 1) + '>; rel="next"';
+          const runs = ((fx.pages && fx.pages[page]) || []).map((id) => fx.runs[id]).filter(Boolean);
+          return fixtureJson(200, {total_count: runs.length, workflow_runs: runs}, headers);
+        }
+        if (parts.length === 7) return fx.runs[parts[6]] ? fixtureJson(200, fx.runs[parts[6]]) : fixtureJson(404, {message: 'Not Found'});
+        if (parts[7] === 'jobs' || (parts[7] === 'attempts' && parts[9] === 'jobs')) {
+          const jobs = (fx.jobs && fx.jobs[parts[6]]) || [];
+          return fixtureJson(200, {total_count: jobs.length, jobs});
+        }
+        return fixtureJson(404, {message: 'Not Found'});
+      };
       const allowedAuth = ['Bearer e2e-token','Bearer work-pat','Bearer expired-pat','Bearer e2e-rotated','Bearer work-rotated'];
       const isWorkAuth = (auth) => auth === 'Bearer work-pat' || auth === 'Bearer work-rotated';
       const isE2eAuth = (auth) => auth === 'Bearer e2e-token' || auth === 'Bearer e2e-rotated';
@@ -118,9 +189,11 @@ before(async () => {
         const url = String(input), auth = options.headers?.Authorization;
         globalThis.__cimRequests.push({ url, auth, method: options.method || 'GET', body: options.body || '' });
         if (!url.startsWith('https://api.github.com/')) throw new Error('Blocked unexpected network URL');
-        if (!allowedAuth.includes(auth)) throw new Error('Unexpected or missing token');
+        if (!allowedAuth.includes(auth) && !String(auth).startsWith('Bearer fx-')) throw new Error('Unexpected or missing token');
         const gate = globalThis.__detailsGate;
         if (gate?.match(url, options)) await gate.until;
+        const fixture = (options.method || 'GET') === 'GET' && url.includes('/repos/') ? globalThis.__repos[url.split('/').slice(4, 6).join('/').toLowerCase()] : undefined;
+        if (fixture) return fixtureResponse(fixture, url);
         if (auth === 'Bearer expired-pat') return new Response('{"message":"Bad credentials"}', {status:401});
         if (url.includes('/repos/acme/slow/')) { globalThis.__slowSignals.push(options.signal); await new Promise(resolve=>setTimeout(resolve,700)); return new Response(JSON.stringify({total_count:1,workflow_runs:[{id:90,name:'Slow',display_title:'Slow private result',status:'completed',conclusion:'success',created_at:'2025-01-01T00:00:00Z'}]}),{status:200,headers:{'content-type':'application/json'}}); }
         if (url.includes('/repos/acme/forbidden/')) return new Response('{"message":"Not Found"}', {status:404});
@@ -140,7 +213,7 @@ before(async () => {
         if (url.endsWith('/actions/runs/1') && !url.includes('/jobs')) return new Response(JSON.stringify({id:1,run_attempt:globalThis.__rerunAttempt,status:'completed',conclusion:globalThis.__rerunAttempt === 1 ? 'failure' : 'success',name:'Build',head_branch:'main',head_sha:'abc123',created_at:new Date(Date.now()-86400000).toISOString()}), {status:200,headers:{'content-type':'application/json','etag':'"run-'+globalThis.__rerunAttempt+'"'}});
         if (url.includes('/actions/runs/1/attempts/') && url.includes('/jobs')) {
           const page = Number(new URL(url).searchParams.get('page') || '1'), headers = new Headers({'content-type':'application/json'});
-          if (page === 1) headers.set('Link','<https://api.github.com/repos/acme/app/actions/runs/1/attempts/'+globalThis.__rerunAttempt+'/jobs?per_page=100&page=2>; rel="next"');
+          if (page === 1) headers.set('Link','<https://api.github.com/repositories/1/actions/runs/1/attempts/'+globalThis.__rerunAttempt+'/jobs?per_page=100&page=2>; rel="next"');
           const jobs = page === 1 ? [{id:100+globalThis.__rerunAttempt,name:'Compile <script>',status:'completed',conclusion:globalThis.__rerunAttempt === 1 ? 'failure' : 'success',started_at:'2025-02-01T00:00:00Z',completed_at:'2025-02-01T00:00:30Z',runner_name:'ubuntu-latest',html_url:'https://github.com/acme/app/actions/runs/1/job/101',steps:[{name:'Checkout',status:'completed',conclusion:'success',started_at:'2025-02-01T00:00:00Z',completed_at:'2025-02-01T00:00:05Z'},{name:'Build the deliberately long-named artifact',status:'completed',conclusion:'success'},{name:'Lint',status:'completed',conclusion:'skipped'}]}] : [{id:200+globalThis.__rerunAttempt,name:'Package checks',status:'completed',conclusion:'success',steps:[]}];
           return new Response(JSON.stringify({total_count:2,jobs}), {status:200,headers});
         }
@@ -150,7 +223,7 @@ before(async () => {
         if (url.includes('/actions/workflows') && (options.method || 'GET') === 'GET' && !url.includes('/dispatches')) {
           if (globalThis.__dispatchDenyContents) return new Response('{"message":"Resource not accessible"}', {status:403,headers:{'content-type':'application/json'}});
           const wpage = Number(new URL(url).searchParams.get('page') || '1');
-          if (wpage === 1) { const h = new Headers({'content-type':'application/json'}); h.set('Link','<https://api.github.com/repos/acme/app/actions/workflows?per_page=100&page=2>; rel="next"'); return new Response(JSON.stringify({total_count:3,workflows:[{id:11,name:'CI',path:'.github/workflows/ci.yml',state:'active'},{id:12,name:'Disabled',path:'.github/workflows/disabled.yml',state:'disabled_active'}]}), {status:200,headers:h}); }
+          if (wpage === 1) { const h = new Headers({'content-type':'application/json'}); h.set('Link','<https://api.github.com/repositories/1/actions/workflows?per_page=100&page=2>; rel="next"'); return new Response(JSON.stringify({total_count:3,workflows:[{id:11,name:'CI',path:'.github/workflows/ci.yml',state:'active'},{id:12,name:'Disabled',path:'.github/workflows/disabled.yml',state:'disabled_active'}]}), {status:200,headers:h}); }
           return new Response(JSON.stringify({total_count:3,workflows:[{id:13,name:'Other',path:'.github/workflows/other.yml',state:'active'}]}), {status:200,headers:{'content-type':'application/json'}});
         }
         if (url.includes('/contents/.github/workflows/')) {
@@ -189,7 +262,7 @@ before(async () => {
           {id:2,name:'Deploy',display_title:'Deploy to preview',head_branch:'feature/demo',status:globalThis.__run2Done ? 'completed' : 'in_progress',conclusion:globalThis.__run2Done ? 'cancelled' : null,run_number:13,run_attempt:2,event:'workflow_dispatch',actor:{login:'bob'},created_at:'2025-02-02T00:00:00Z',updated_at:'2025-02-02T00:01:00Z',html_url:'https://evil.example/steal'}
         ];
         const headers = new Headers({'content-type':'application/json','etag':globalThis.__run2Done ? '"fixture-done"' : '"fixture"'});
-         if (page < 4 && isE2eAuth(auth)) headers.set('Link', '<https://api.github.com/repos/acme/app/actions/runs?per_page=30&page='+(page+1)+'>; rel="next"');
+         if (page < 4 && isE2eAuth(auth)) headers.set('Link', '<https://api.github.com/repositories/1/actions/runs?per_page=30&page='+(page+1)+'>; rel="next"');
         if (options.headers?.['If-None-Match'] && !globalThis.__run2Done) return new Response(null, {status:304,headers});
         return new Response(JSON.stringify({total_count:3,workflow_runs:runs}), {status:200,headers});
       };
@@ -260,11 +333,12 @@ test('profiles route their own PATs, filter identity, paginate without rewind, a
     assert.equal(await evaluate(`document.querySelectorAll('#run-list a').length`), 1);
     assert.equal(await evaluate(`document.querySelector('#run-list').textContent.includes('Running')`), true);
     assert.equal(await evaluate(`document.querySelector('#run-list a').href`), 'https://github.com/acme/app/actions/runs/1');
-    await evaluate(`document.querySelector('#search').value='Compile'; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true}))`);
+    await setSearch('Compile');
     assert.equal(await evaluate(`document.querySelectorAll('#run-list .run-card').length`), 1);
-    await evaluate(`document.querySelector('#search').value='no match'; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true}))`);
+    await setSearch('no match');
     assert.equal(await evaluate(`!document.querySelector('#filtered-empty').hidden`), true);
-    await evaluate(`document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#older').click()`);
+    await setSearch('');
+    await evaluate(`document.querySelector('#older').click()`);
     await waitFor(`document.querySelector('#run-list').textContent.includes('Older page 2')`);
     await evaluate(`document.querySelector('#refresh').click()`);
     await sleep(100);
@@ -354,14 +428,13 @@ test('filters except search are remembered across reloads and never leak into ot
         await setSelect('#workflow-filter', 'Deploy');
         await setSelect('#branch-filter', 'feature/demo');
         await setStatusMenu('show', ['active', 'failure']);
-        await evaluate(`document.querySelector('#search').value='preview'; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true}))`);
+        await setSearch('preview');
         const stored = JSON.parse(await evaluate(`localStorage.getItem(${JSON.stringify(FILTERS_KEY)})`));
         assert.equal(stored.repo, 'acme/app');
         assert.deepEqual(stored.statuses.sort(), ['active', 'failure']);
         assert.equal(JSON.stringify(stored).includes('preview'), false);
-        await evaluate(`globalThis.__filtersBeforeReload=true`);
-        await send('Page.reload', {}, pageSession);
-        await waitFor(`typeof globalThis.__filtersBeforeReload==='undefined' && document.querySelector('#run-list').textContent.includes('Deploy to preview')`);
+        await reload();
+        await waitFor(`document.querySelector('#run-list').textContent.includes('Deploy to preview')`);
         assert.equal(await evaluate(`(() => { const v = (id) => document.querySelector(id).selectedOptions[0].text; return [v('#profile-filter'), v('#repo-filter'), v('#workflow-filter'), v('#branch-filter'), document.querySelector('#search').value].join('|'); })()`), 'Personal|acme/app|Deploy|feature/demo|');
         assert.equal(await statusSummary(), 'Show: Active, Failure');
         assert.equal(await evaluate(`document.querySelector('#status-menu input[value=show]').checked`), true);
@@ -375,7 +448,7 @@ test('filters except search are remembered across reloads and never leak into ot
 test('saved filters whose option never appears are dropped after the first load', { skip: !CHROME && 'Chrome not found' }, async () => {
     try {
         await evaluate(`localStorage.setItem(${JSON.stringify(FILTERS_KEY)}, JSON.stringify({ profile: 'all', repo: 'acme/app', workflow: 'all', branch: 'gone/branch', statusMode: 'show', statuses: [] }))`);
-        await send('Page.reload', {}, pageSession);
+        await reload();
         await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app')`);
         await waitFor(`JSON.parse(localStorage.getItem(${JSON.stringify(FILTERS_KEY)})).branch === 'all'`);
         assert.equal(await evaluate(`(() => { const v = (id) => document.querySelector(id).selectedOptions[0].text; return [v('#repo-filter'), v('#branch-filter')].join('|'); })()`), 'acme/app|All branches');
@@ -384,7 +457,7 @@ test('saved filters whose option never appears are dropped after the first load'
         assert.equal(JSON.stringify(stored).includes('gone/branch'), false);
     } finally {
         await evaluate(`localStorage.removeItem(${JSON.stringify(FILTERS_KEY)})`);
-        await send('Page.reload', {}, pageSession);
+        await reload();
         await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app')`);
     }
 });
@@ -495,7 +568,7 @@ test('toolbar discovers only its own dashboard context and reuses the open page'
     const contexts = await evaluate(`chrome.runtime.getContexts({contextTypes:['TAB'], documentUrls:[chrome.runtime.getURL('dashboard.html')]}).then(list=>list.filter(entry=>entry.documentUrl===chrome.runtime.getURL('dashboard.html') && Number.isInteger(entry.tabId) && Number.isInteger(entry.windowId)).map(entry=>({tabId:entry.tabId, windowId:entry.windowId, documentUrl:entry.documentUrl})))`);
     assert.ok(contexts.length >= 1, `expected own dashboard context (${await platformInfo()})`);
     assert.ok(contexts.every((entry) => entry.documentUrl === `chrome-extension://${extensionId}/dashboard.html`), await platformInfo());
-    if (!workerSession) return;
+    assert.ok(workerSession, 'the toolbar service worker attached');
     const before = await evaluateWorker(`chrome.runtime.getContexts({contextTypes:['TAB'], documentUrls:[chrome.runtime.getURL('dashboard.html')]}).then(list=>list.filter(entry=>Number.isInteger(entry.tabId)).length)`);
     const first = await evaluateWorker(`openDashboard().then(tab=>tab.id)`);
     const second = await evaluateWorker(`openDashboard().then(tab=>tab.id)`);
@@ -985,6 +1058,11 @@ test('Start workflow stays still across repeated requests, scrolling and wrapped
         const after=await rect();
         assert.equal(after.inside,true,`${label}: submit is visible`);
         for(const key of ['x','y','width','height']) assert.ok(Math.abs(after[key]-before[key])<=1,`${label}: ${key} moved (${before[key]} -> ${after[key]})`);
+        // The status, result link and acknowledge button live in the strip above Start.
+        const strip = await evaluate(`(() => { const d=document.querySelector('#dispatch-dialog'), s=d.querySelector('.dispatch-strip'), box=d.getBoundingClientRect(), r=s.getBoundingClientRect(); const pieces=[...s.querySelectorAll('#dispatch-status:not([hidden]), .dispatch-result a, .dispatch-result button')].map((n)=>n.getBoundingClientRect()); return {overflowX:s.scrollWidth>s.clientWidth+1, inside:r.left>=box.left-1 && r.right<=box.right+1 && r.bottom<=box.bottom+1, pieces:pieces.every((p)=>p.width>0 && p.left>=box.left-1 && p.right<=box.right+1)}; })()`);
+        assert.equal(strip.overflowX,false,`${label}: the status strip does not overflow sideways`);
+        assert.equal(strip.inside,true,`${label}: the status strip stays inside the dialog`);
+        assert.equal(strip.pieces,true,`${label}: status, link and acknowledge stay inside the dialog`);
     };
     try {
         for(const [width,height,noInputs] of [[1440,900,false],[390,844,false],[667,375,true],[320,568,true]]) {
@@ -1014,7 +1092,7 @@ test('Start workflow stays still across repeated requests, scrolling and wrapped
             await waitFor(`document.querySelector('#dispatch-result button')`);
             await evaluate(`document.querySelector('#dispatch-status').textContent+=' long-feedback-without-spaces'.repeat(60); document.querySelector('#dispatch-result button').scrollIntoView({block:'end'})`);
             await stable(before,`${width}px wrapped uncertainty`);
-            assert.equal(await evaluate(`(() => { const body=document.querySelector('#dispatch-dialog .dispatch-body'), ack=body.querySelector('.dispatch-result button').getBoundingClientRect(), r=body.getBoundingClientRect(); return ack.top>=r.top && ack.bottom<=r.bottom+1 && body.scrollWidth<=body.clientWidth+1; })()`),true,'uncertainty acknowledgement remains reachable without horizontal overflow');
+            assert.equal(await evaluate(`(() => { const strip=document.querySelector('#dispatch-dialog .dispatch-strip'), ack=strip.querySelector('.dispatch-result button').getBoundingClientRect(), r=strip.getBoundingClientRect(); return ack.top>=r.top-1 && ack.bottom<=r.bottom+1 && strip.scrollWidth<=strip.clientWidth+1; })()`),true,'uncertainty acknowledgement remains reachable in the strip without horizontal overflow');
             await evaluate(`document.querySelector('#dispatch-result button').click(); document.querySelector('#dispatch-dialog .dispatch-body').scrollTop=0; globalThis.__dispatchAmbiguous=false`);
             await stable(before,`${width}px acknowledgement`);
             await evaluate(`document.querySelector('#dispatch-close').click()`);
@@ -1040,6 +1118,7 @@ test('stale workflow loads never restore and non-dispatchable workflows cannot s
 });
 
 test('uncertain dispatch gates retry until acknowledged and unrelated profiles stay usable', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const workBefore = await countAuth('Bearer work-pat');
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=true; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
     await evaluate(`document.querySelector('#dispatch-profile').value=[...document.querySelector('#dispatch-profile').options].find(o=>o.text.startsWith('Personal')).value; document.querySelector('#dispatch-profile').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -1063,7 +1142,9 @@ test('uncertain dispatch gates retry until acknowledged and unrelated profiles s
     await waitFor(`document.querySelector('#dispatch-result').textContent.includes('Open run 77')`);
     assert.equal(await evaluate(`globalThis.__cimRequests.filter(x=>x.method==='POST' && x.url.includes('/dispatches')).length`), during + 1);
     await evaluate(`document.querySelector('#dispatch-close').click()`);
-    assert.equal(await evaluate(`globalThis.__cimRequests.some(x=>x.auth==='Bearer work-rotated' || x.auth==='Bearer work-pat')`), true);
+    // The Work profile keeps polling while Personal's dispatch gate is held.
+    await evaluate(`document.querySelector('#refresh').click()`);
+    await waitFor(`globalThis.__cimRequests.filter(x=>x.auth==='Bearer work-pat').length > ${workBefore}`);
 });
 
 test('uncertain dispatch survives dialog close and reopen with ack gate', { skip: !CHROME && 'Chrome not found' }, async () => {
@@ -1142,4 +1223,481 @@ test('storage repo removal during schema load never restores stale dispatch data
     assert.equal(await evaluate(`document.querySelector('#dispatch-start').disabled`), true);
     assert.equal(await evaluate(`[...document.querySelector('#dispatch-profile').options].some(o=>o.text.startsWith('Work'))`), true);
     await evaluate(`document.querySelector('#dispatch-close').click()`);
+});
+
+// Added cases below. Each owns its profiles, fixture repositories and run IDs, and removes them again.
+// The last test removes the profiles every earlier test left behind, so it must stay last.
+async function openSettingsFor(name) {
+    await evaluate(`document.querySelector('#settings-open').click(); var select = document.querySelector('#profile-select'); select.value = [...select.options].find((o) => o.text.startsWith(${JSON.stringify(name + ' ·')})).value; select.dispatchEvent(new Event('change', {bubbles: true}))`);
+    await waitFor(`document.querySelector('#settings-dialog').open && document.querySelector('#profile-name').value === ${JSON.stringify(name)}`);
+}
+const rowFor = (title) => `[...document.querySelectorAll('#run-list .run-card')].find((card) => card.textContent.includes(${JSON.stringify(title)}))`;
+const expandRow = (title) => evaluate(`${rowFor(title)}.querySelector('.run-toggle').click()`);
+const dismissNotices = () => evaluate(`document.querySelectorAll('#notices .notice button').forEach((button) => button.click())`);
+// Refresh shows Refreshing… at once; the next Refresh label means the cycle has finished.
+async function pressRefresh() {
+    await evaluate(`document.querySelector('#refresh').click()`);
+    await waitFor(`document.querySelector('#refresh').textContent === 'Refresh'`);
+}
+const repoErrorLine = (prefix) => evaluate(`([...document.querySelectorAll('#repo-errors > div')].map((node) => node.textContent).find((text) => text.startsWith(${JSON.stringify(prefix)})) || '')`);
+const rowsLoaded = (...titles) => `[${titles.map((title) => `Boolean(${rowFor(title)})`).join(', ')}].every(Boolean)`;
+
+test('load older runs works for a repository written with capitals in Settings', { skip: !CHROME && 'Chrome not found' }, async () => {
+    await setFixture('Acme/Caps', { id: 9001, runs: { 8001: fixtureRun(8001, 'Acme/Caps', { display_title: 'Caps newest' }), 8002: fixtureRun(8002, 'Acme/Caps', { display_title: 'Caps older page' }) }, pages: { 1: [8001], 2: [8002] } });
+    try {
+        await resetView();
+        await addProfile('Caps', 'Acme/Caps', 'fx-caps');
+        await pick('#profile-filter', 'Caps');
+        await waitFor(`document.querySelector('#run-list').textContent.includes('Caps newest')`);
+        await evaluate(`document.querySelector('#older').click()`);
+        await waitFor(`document.querySelector('#run-list').textContent.includes('Caps older page')`);
+        await waitFor(`document.querySelector('#older').disabled`);
+        assert.equal(await evaluate(`globalThis.__cimRequests.some((x) => x.url.startsWith('https://api.github.com/repos/Acme/Caps/actions/runs') && x.url.includes('page=2'))`), true, 'the older page request keeps the spelling from Settings');
+        assert.deepEqual(await evaluate(`[...document.querySelectorAll('#run-list .run-repo')].map((node) => node.textContent)`), ['Acme/Caps', 'Acme/Caps']);
+        assert.deepEqual(await evaluate(`[...document.querySelectorAll('#repo-filter option')].map((o) => o.text).filter((text) => text.toLowerCase() === 'acme/caps')`), ['Acme/Caps']);
+    } finally {
+        await resetView();
+        await removeProfile('Caps');
+        await clearFixture('Acme/Caps');
+    }
+});
+
+test('an expanded active run that completes shows its final jobs after the next poll', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/live';
+    await setFixture(repo, { id: 9002, runs: { 8101: fixtureRun(8101, repo, { display_title: 'Live build', status: 'in_progress', conclusion: null }) }, pages: { 1: [8101] }, jobs: { 8101: [{ id: 8201, name: 'Live job', status: 'in_progress', conclusion: null, steps: [] }] } });
+    try {
+        await resetView();
+        await addProfile('Live', repo, 'fx-live');
+        await waitFor(`Boolean(${rowFor('Live build')})`);
+        await expandRow('Live build');
+        await waitFor(`${rowFor('Live build')}.querySelector('.job-status')?.textContent === 'in_progress'`);
+        await patchFixture(repo, `fixture.runs[8101].status = 'completed'; fixture.runs[8101].conclusion = 'success'; fixture.jobs[8101][0].status = 'completed'; fixture.jobs[8101][0].conclusion = 'success';`);
+        // A visible-again poll is not a forced refresh, so only the regular poll can reveal the completion.
+        await hideDashboard();
+        await visibleAgain();
+        await waitFor(`${rowFor('Live build')}.querySelector('.job-status')?.textContent === 'success' && ${rowFor('Live build')}.textContent.includes('Success')`);
+    } finally {
+        await removeProfile('Live');
+        await clearFixture(repo);
+    }
+});
+
+test('an active run missing from the latest list is fetched by ID, and a 404 removes it without pausing the repository', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/dropped';
+    await setFixture(repo, { id: 9003, runs: { 8301: fixtureRun(8301, repo, { display_title: 'Dropped active', status: 'in_progress', conclusion: null }), 8302: fixtureRun(8302, repo, { display_title: 'Vanished active', status: 'in_progress', conclusion: null }) }, pages: { 1: [8301, 8302] } });
+    try {
+        await resetView();
+        await addProfile('Dropped', repo, 'fx-dropped');
+        await waitFor(rowsLoaded('Dropped active', 'Vanished active'));
+        await patchFixture(repo, `fixture.pages[1] = []; fixture.runs[8301].status = 'completed'; fixture.runs[8301].conclusion = 'success'; delete fixture.runs[8302];`);
+        await pressRefresh();
+        await waitFor(`${rowFor('Dropped active')}.textContent.includes('Success') && !document.querySelector('#run-list').textContent.includes('Vanished active')`);
+        assert.equal(await evaluate(`document.querySelector('#repo-errors').textContent.includes('Dropped')`), false, 'a 404 by ID does not pause the repository');
+        await patchFixture(repo, `fixture.pages[1] = [8303]; fixture.runs[8303] = ${JSON.stringify(fixtureRun(8303, repo, { display_title: 'After drop' }))};`);
+        await pressRefresh();
+        await waitFor(`document.querySelector('#run-list').textContent.includes('After drop')`);
+    } finally {
+        await removeProfile('Dropped');
+        await clearFixture(repo);
+    }
+});
+
+test('a repository paused after 404 says how to resume and polls again after a successful Test access', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/paused';
+    await setFixture(repo, { id: 9004, status: 404, runs: { 8401: fixtureRun(8401, repo, { display_title: 'Paused run' }) }, pages: { 1: [8401] } });
+    try {
+        await resetView();
+        await addProfile('Paused', repo, 'fx-paused');
+        await waitFor(`[...document.querySelectorAll('#repo-errors > div')].some((node) => node.textContent.startsWith('Paused · acme/paused') && node.textContent.includes('Paused; press Refresh to retry.'))`);
+        const whilePaused = await countUrl('/repos/acme/paused/actions/runs');
+        await sleep(300);
+        assert.equal(await countUrl('/repos/acme/paused/actions/runs'), whilePaused, 'a paused repository is not polled');
+        await patchFixture(repo, `delete fixture.status`);
+        await openSettingsFor('Paused');
+        await evaluate(`document.querySelector('#test-access').click()`);
+        await waitFor(`document.querySelector('#settings-message').textContent.includes('access confirmed')`);
+        await evaluate(`document.querySelector('#settings-close').click()`);
+        await waitFor(`Boolean(${rowFor('Paused run')})`);
+        assert.equal(await countUrl('/repos/acme/paused/actions/runs') > whilePaused, true, 'a successful Test access polls the repository again');
+        assert.equal(await repoErrorLine('Paused · acme/paused'), '', 'a successful test clears the pause line');
+    } finally {
+        await removeProfile('Paused');
+        await clearFixture(repo);
+    }
+});
+
+test('expanding a run whose token expired or is rate limited says why, not that no jobs were returned', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const expired = 'acme/stale', limited = 'acme/throttled';
+    await setFixture(expired, { id: 9005, runs: { 8501: fixtureRun(8501, expired, { display_title: 'Stale run' }) }, pages: { 1: [8501] } });
+    await setFixture(limited, { id: 9006, runs: { 8502: fixtureRun(8502, limited, { display_title: 'Throttled run' }) }, pages: { 1: [8502] } });
+    try {
+        await resetView();
+        await addProfile('Stale', expired, 'fx-stale');
+        await addProfile('Throttled', limited, 'fx-throttled');
+        await waitFor(rowsLoaded('Stale run', 'Throttled run'));
+        await patchFixture(expired, `fixture.status = 401; fixture.message = 'Bad credentials';`);
+        await patchFixture(limited, `fixture.status = 429; fixture.retryAfter = 600;`);
+        await pressRefresh();
+        await waitFor(`document.querySelector('#repo-errors').textContent.includes('invalid or expired') && document.querySelector('#repo-errors').textContent.includes('rate limit')`);
+        await expandRow('Stale run');
+        await expandRow('Throttled run');
+        await waitFor(`${rowFor('Stale run')}.querySelector('.detail-error')?.textContent.includes('invalid or expired')`);
+        await waitFor(`${rowFor('Throttled run')}.querySelector('.detail-error')?.textContent.includes('rate limit')`);
+        assert.equal(await evaluate(`${rowFor('Stale run')}.textContent.includes('No jobs were returned')`), false);
+        assert.equal(await evaluate(`${rowFor('Throttled run')}.textContent.includes('No jobs were returned')`), false);
+    } finally {
+        await removeProfile('Stale');
+        await removeProfile('Throttled');
+        await clearFixture(expired);
+        await clearFixture(limited);
+    }
+});
+
+test('a rate-limited profile stops requesting until its resume time while the other profile keeps polling', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const limited = 'acme/ratea', healthy = 'acme/rateb';
+    await setFixture(limited, { id: 9007, runs: { 8601: fixtureRun(8601, limited, { display_title: 'Limited run' }) }, pages: { 1: [8601] } });
+    await setFixture(healthy, { id: 9008, runs: { 8602: fixtureRun(8602, healthy, { display_title: 'Healthy run' }) }, pages: { 1: [8602] } });
+    try {
+        await resetView();
+        await addProfile('RateA', limited, 'fx-ratea');
+        await addProfile('RateB', healthy, 'fx-rateb');
+        await waitFor(rowsLoaded('Limited run', 'Healthy run'));
+        await patchFixture(limited, `fixture.status = 429; fixture.retryAfter = 600;`);
+        await pressRefresh();
+        await waitFor(`document.querySelector('#repo-errors').textContent.includes('acme/ratea') && document.querySelector('#repo-errors').textContent.includes('refresh resumes at')`);
+        const limitedAfterFirst = await countAuth('Bearer fx-ratea');
+        const healthyBefore = await countAuth('Bearer fx-rateb');
+        await pressRefresh();
+        await pressRefresh();
+        assert.equal(await countAuth('Bearer fx-rateb') > healthyBefore, true, 'the healthy profile keeps polling');
+        assert.equal(await countAuth('Bearer fx-ratea'), limitedAfterFirst, 'the rate-limited profile sends nothing until it resumes');
+    } finally {
+        await removeProfile('RateA');
+        await removeProfile('RateB');
+        await clearFixture(limited);
+        await clearFixture(healthy);
+    }
+});
+
+test('rows of one profile appear while another profile is still waiting for a slow repository', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const slow = 'acme/slowone', fast = 'acme/fastone';
+    await setFixture(slow, { id: 9009, runs: { 8701: fixtureRun(8701, slow, { display_title: 'Slow repo run' }) }, pages: { 1: [8701] } });
+    await setFixture(fast, { id: 9010, runs: { 8702: fixtureRun(8702, fast, { display_title: 'Fast repo run' }) }, pages: { 1: [8702] } });
+    try {
+        await resetView();
+        await addProfile('SlowOne', slow, 'fx-slowone');
+        await addProfile('FastOne', fast, 'fx-fastone');
+        await waitFor(rowsLoaded('Slow repo run', 'Fast repo run'));
+        await patchFixture(slow, `fixture.delayMs = 2500; fixture.started = 0; fixture.answered = 0;`);
+        await patchFixture(fast, `fixture.runs[8703] = ${JSON.stringify(fixtureRun(8703, fast, { display_title: 'Fresh fast run' }))}; fixture.pages[1] = [8702, 8703];`);
+        await evaluate(`document.querySelector('#refresh').click()`);
+        await waitFor(`Boolean(${rowFor('Fresh fast run')})`);
+        assert.equal(await evaluate(`globalThis.__repos['acme/slowone'].started > 0 && globalThis.__repos['acme/slowone'].answered === 0`), true, 'the fast profile showed rows while the slow repository had not answered');
+        await waitFor(`Boolean(${rowFor('Slow repo run')}) && document.querySelector('#refresh').textContent === 'Refresh'`);
+    } finally {
+        await removeProfile('SlowOne');
+        await removeProfile('FastOne');
+        await clearFixture(slow);
+        await clearFixture(fast);
+    }
+});
+
+test('an unchanged refresh keeps the card node, the text selection and the summary, error and filter DOM untouched', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/steady';
+    await setFixture(repo, { id: 9011, runs: { 8801: fixtureRun(8801, repo, { display_title: 'Steady run' }) }, pages: { 1: [8801] }, jobs: { 8801: [{ id: 8901, name: 'Steady job', status: 'completed', conclusion: 'success', steps: [] }] } });
+    try {
+        await resetView();
+        await addProfile('Steady', repo, 'fx-steady');
+        await waitFor(`Boolean(${rowFor('Steady run')})`);
+        await expandRow('Steady run');
+        await waitFor(`${rowFor('Steady run')}.textContent.includes('Steady job')`);
+        await evaluate(`(() => { window.__steadyCard = ${rowFor('Steady run')}; const range = document.createRange(); range.selectNodeContents(window.__steadyCard.querySelector('.detail-meta')); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); })()`);
+        await evaluate(`globalThis.__churn = []; globalThis.__observers = ['summary', 'repo-errors', 'repo-filter'].map((id) => { const observer = new MutationObserver((records) => globalThis.__churn.push(...records.map((record) => id + ':' + record.type))); observer.observe(document.getElementById(id), { childList: true, subtree: true, characterData: true, attributes: true }); return observer; })`);
+        await pressRefresh();
+        assert.equal(await evaluate(`${rowFor('Steady run')} === window.__steadyCard`), true, 'an unchanged refresh keeps the same card node');
+        assert.equal(await evaluate(`getSelection().toString().length > 0 && window.__steadyCard.contains(getSelection().anchorNode)`), true, 'the text selection in the expanded card survives a refresh');
+        const churn = await evaluate(`(() => { const pending = globalThis.__observers.flatMap((observer) => observer.takeRecords()).length; globalThis.__observers.forEach((observer) => observer.disconnect()); return globalThis.__churn.concat(pending ? ['pending'] : []); })()`);
+        assert.deepEqual(churn, [], 'nothing changed in #summary, #repo-errors or the repository filter');
+    } finally {
+        await evaluate(`getSelection().removeAllRanges(); delete window.__steadyCard; delete globalThis.__churn; delete globalThis.__observers`);
+        await removeProfile('Steady');
+        await clearFixture(repo);
+    }
+});
+
+test('a refused cancel stays in the notices through refreshes, stays visible when scrolled and goes away on Dismiss', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/cancelrefused';
+    await setFixture(repo, { id: 9012, runs: { 8951: fixtureRun(8951, repo, { display_title: 'Refused cancel', status: 'in_progress', conclusion: null }) }, pages: { 1: [8951] } });
+    const notice = 'GitHub could not cancel this run';
+    try {
+        await resetView();
+        await addProfile('Refused', repo, 'fx-refused');
+        await waitFor(`Boolean(${rowFor('Refused cancel')})`);
+        await evaluate(`globalThis.__cancelMode = 'conflict'; window.confirm = () => true; ${rowFor('Refused cancel')}.querySelector('.cancel-run').click()`);
+        await waitFor(`document.querySelector('#notices').textContent.includes(${JSON.stringify(notice)})`);
+        await pressRefresh();
+        await pressRefresh();
+        assert.equal(await evaluate(`document.querySelector('#notices').textContent.includes(${JSON.stringify(notice)})`), true, 'the notice survives two refreshes');
+        await evaluate(`document.querySelector('main').style.minHeight = '3000px'; window.scrollTo(0, 1500)`);
+        await waitFor(`window.scrollY > 0`);
+        assert.equal(await evaluate(`(() => { const r = document.querySelector('#notices .notice').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()`), true, 'the notice is visible while the page is scrolled down');
+        await evaluate(`document.querySelector('main').style.minHeight = ''; window.scrollTo(0, 0)`);
+        await evaluate(`window.confirm = () => true; ${rowFor('Refused cancel')}.querySelector('.cancel-run').click()`);
+        await waitFor(`document.querySelector('#notices').textContent.includes(${JSON.stringify(notice)})`);
+        assert.equal(await evaluate(`document.querySelectorAll('#notices .notice').length`), 1, 'cancelling again replaces the notice');
+        await evaluate(`document.querySelector('#notices .notice button').click()`);
+        assert.equal(await evaluate(`document.querySelectorAll('#notices .notice').length`), 0, 'Dismiss removes the notice');
+        assert.equal(await evaluate(`document.activeElement !== document.body && document.activeElement.tagName === 'BUTTON'`), true, 'Dismiss moves focus to a control');
+    } finally {
+        await evaluate(`globalThis.__cancelMode = 'ok'; window.scrollTo(0, 0); document.querySelector('main').style.minHeight = ''`);
+        await dismissNotices();
+        await removeProfile('Refused');
+        await clearFixture(repo);
+    }
+});
+
+test('a profile without a token shows token needed with a way to Settings while other profiles keep polling', { skip: !CHROME && 'Chrome not found' }, async () => {
+    await setFixture('acme/needa', { id: 9013, runs: { 9001: fixtureRun(9001, 'acme/needa', { display_title: 'Need A run' }) }, pages: { 1: [9001] } });
+    await setFixture('acme/needb', { id: 9014, runs: { 9002: fixtureRun(9002, 'acme/needb', { display_title: 'Need B run' }) }, pages: { 1: [9002] } });
+    try {
+        await resetView();
+        await addProfile('NeedA', 'acme/needa', 'fx-needa');
+        await addProfile('NeedB', 'acme/needb', 'fx-needb');
+        await waitFor(rowsLoaded('Need A run', 'Need B run'));
+        await openSettingsFor('NeedA');
+        await evaluate(`window.confirm = () => true; document.querySelector('#forget-token').click()`);
+        await waitFor(`document.querySelector('#token-needed').textContent.includes('NeedA: token needed')`);
+        await evaluate(`document.querySelector('#settings-close').click()`);
+        const healthyBefore = await countAuth('Bearer fx-needb');
+        await pressRefresh();
+        assert.equal(await countAuth('Bearer fx-needb') > healthyBefore, true, 'the other profile keeps polling');
+        await evaluate(`[...document.querySelectorAll('#token-needed button')].find((button) => button.textContent === 'Open Settings').click()`);
+        await waitFor(`document.querySelector('#settings-dialog').open && document.activeElement?.id === 'token'`);
+        assert.equal(await evaluate(`document.querySelector('#profile-name').value`), 'NeedA', 'Open Settings opens that profile');
+        await evaluate(`document.querySelector('#settings-close').click()`);
+    } finally {
+        await removeProfile('NeedA');
+        await removeProfile('NeedB');
+        await clearFixture('acme/needa');
+        await clearFixture('acme/needb');
+    }
+});
+
+test('a denied rerun shows its error in the rerun controls until the next rerun starts', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/rerunfail';
+    await setFixture(repo, { id: 9015, runs: { 9101: fixtureRun(9101, repo, { display_title: 'Rerun denied run', conclusion: 'failure' }) }, pages: { 1: [9101] }, jobs: { 9101: [{ id: 9201, name: 'Only job', status: 'completed', conclusion: 'failure', steps: [] }] } });
+    const controls = `${rowFor('Rerun denied run')}.querySelector('.rerun-controls')`;
+    try {
+        await resetView();
+        await addProfile('Rerun', repo, 'fx-rerun');
+        await waitFor(`Boolean(${rowFor('Rerun denied run')})`);
+        await expandRow('Rerun denied run');
+        await waitFor(`${rowFor('Rerun denied run')}.textContent.includes('Only job')`);
+        await evaluate(`globalThis.__rerunDeny = true; window.confirm = () => true; ${controls}.querySelector('button').click()`);
+        await waitFor(`${controls}.querySelector('.rerun-error')?.textContent.includes('needs Actions: write permission')`);
+        await pressRefresh();
+        assert.equal(await evaluate(`${controls}.querySelector('.rerun-error')?.textContent.includes('needs Actions: write permission')`), true, 'the denied reason is still there after a refresh');
+        await evaluate(`globalThis.__rerunDeny = false; window.confirm = () => true; ${controls}.querySelector('button').click()`);
+        assert.equal(await evaluate(`${controls}.querySelector('.rerun-error') === null`), true, 'the next rerun clears the denied reason');
+    } finally {
+        await evaluate(`globalThis.__rerunDeny = false`);
+        await removeProfile('Rerun');
+        await clearFixture(repo);
+    }
+});
+
+test('closing New run while a start is in flight leaves a notice with the workflow link, and Dismiss keeps the gate', { skip: !CHROME && 'Chrome not found' }, async () => {
+    try {
+        await resetView();
+        await dismissNotices();
+        await evaluate(`window.confirm = () => true; globalThis.__dispatchHang = true; globalThis.__dispatchFlaky = false; document.querySelector('#new-run').click()`);
+        await waitFor(`document.querySelector('#dispatch-dialog').open`);
+        await evaluate(`var s = document.querySelector('#dispatch-profile'); s.value = [...s.options].find((o) => o.text.startsWith('Work')).value; s.dispatchEvent(new Event('change', {bubbles: true}))`);
+        await waitFor(`document.querySelector('#dispatch-inputs').textContent.includes('greeting')`);
+        const posts = await countPosts('/dispatches');
+        await evaluate(`document.querySelector('#dispatch-form').requestSubmit()`);
+        await waitFor(`globalThis.__cimRequests.filter((x) => x.method === 'POST' && x.url.includes('/dispatches')).length > ${posts}`);
+        await evaluate(`document.querySelector('#dispatch-close').click()`);
+        await waitFor(`document.querySelector('#notices').textContent.includes('may have been started')`);
+        assert.equal(await evaluate(`[...document.querySelectorAll('#notices .notice')].find((n) => n.textContent.includes('may have been started')).querySelector('a').getAttribute('href')`), 'https://github.com/acme/work/actions/workflows/ci.yml');
+        await evaluate(`document.querySelector('#notices .notice button').click()`);
+        assert.equal(await evaluate(`document.querySelectorAll('#notices .notice').length`), 0, 'Dismiss removes the notice');
+        await evaluate(`globalThis.__dispatchHang = false; document.querySelector('#new-run').click()`);
+        await waitFor(`document.querySelector('#dispatch-dialog').open`);
+        await evaluate(`var s = document.querySelector('#dispatch-profile'); s.value = [...s.options].find((o) => o.text.startsWith('Work')).value; s.dispatchEvent(new Event('change', {bubbles: true}))`);
+        await waitFor(`document.querySelector('#dispatch-workflow').options.length >= 3`);
+        await evaluate(`document.querySelector('#dispatch-load').click()`);
+        await waitFor(`document.querySelector('#dispatch-status').textContent.includes('may have been accepted')`);
+        assert.equal(await evaluate(`document.querySelector('#dispatch-start').disabled`), true, 'the gate in the form survives the dismissed notice');
+        await evaluate(`[...document.querySelectorAll('#dispatch-result button')].find((b) => b.textContent.includes('I checked GitHub')).click()`);
+    } finally {
+        await evaluate(`globalThis.__dispatchHang = false; if (document.querySelector('#dispatch-dialog').open) document.querySelector('#dispatch-close').click()`);
+        await dismissNotices();
+    }
+});
+
+test('a repository paused by Load older runs says how to resume', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/olderfail';
+    await setFixture(repo, { id: 9016, failPage: 2, status: 404, runs: { 9301: fixtureRun(9301, repo, { display_title: 'Older first' }), 9302: fixtureRun(9302, repo, { display_title: 'Older never' }) }, pages: { 1: [9301], 2: [9302] } });
+    try {
+        await resetView();
+        await addProfile('OlderFail', repo, 'fx-olderfail');
+        await pick('#profile-filter', 'OlderFail');
+        await waitFor(`Boolean(${rowFor('Older first')})`);
+        await evaluate(`document.querySelector('#older').click()`);
+        await waitFor(`[...document.querySelectorAll('#repo-errors > div')].some((node) => node.textContent.startsWith('OlderFail · acme/olderfail') && node.textContent.includes('Paused; press Refresh to retry.'))`);
+        assert.equal(await evaluate(`document.querySelector('#run-list').textContent.includes('Older never')`), false);
+    } finally {
+        await dismissNotices();
+        await resetView();
+        await removeProfile('OlderFail');
+        await clearFixture(repo);
+    }
+});
+
+test('switching profile asks before dropping a typed token, Forget token asks first, and Test access reports progress', { skip: !CHROME && 'Chrome not found' }, async () => {
+    await setFixture('acme/typed', { id: 9017, runs: { 9401: fixtureRun(9401, 'acme/typed', { display_title: 'Typed run' }) }, pages: { 1: [9401] } });
+    await setFixture('acme/testslow', { id: 9018, delayMs: 1500, runs: { 9402: fixtureRun(9402, 'acme/testslow', { display_title: 'Test slow run' }) }, pages: { 1: [9402] } });
+    await setFixture('acme/testfast', { id: 9019, runs: { 9403: fixtureRun(9403, 'acme/testfast', { display_title: 'Test fast run' }) }, pages: { 1: [9403] } });
+    try {
+        await resetView();
+        await addProfile('Typed', 'acme/typed', 'fx-typed');
+        await openSettingsFor('Typed');
+        await evaluate(`var token = document.querySelector('#token'); token.value = 'typed-unsaved'; token.dispatchEvent(new Event('input', {bubbles: true}))`);
+        await evaluate(`globalThis.__asked = []; window.confirm = (message) => { globalThis.__asked.push(String(message)); return false; }; var select = document.querySelector('#profile-select'); select.value = [...select.options].find((o) => o.text.startsWith('Personal ·')).value; select.dispatchEvent(new Event('change', {bubbles: true}))`);
+        assert.equal(await evaluate(`globalThis.__asked.length`), 1, 'switching away from typed values asks first');
+        assert.equal(await evaluate(`document.querySelector('#profile-name').value`), 'Typed', 'answering no keeps the form');
+        assert.equal(await evaluate(`document.querySelector('#token').value`), 'typed-unsaved', 'answering no keeps the typed token');
+        assert.equal(await evaluate(`document.querySelector('#profile-select').selectedOptions[0].text.startsWith('Typed ·')`), true, 'answering no keeps the selected profile');
+        await evaluate(`window.confirm = (message) => { globalThis.__asked.push(String(message)); return false; }; document.querySelector('#forget-token').click()`);
+        assert.equal(await evaluate(`globalThis.__asked.length`), 2, 'Forget token asks first');
+        assert.equal(await evaluate(`document.querySelector('#token-needed').textContent.includes('Typed: token needed')`), false, 'answering no keeps the token');
+        await evaluate(`window.confirm = () => true; document.querySelector('#forget-token').click()`);
+        await waitFor(`document.querySelector('#token-needed').textContent.includes('Typed: token needed')`);
+        await evaluate(`document.querySelector('#settings-close').click()`);
+        await addProfile('Testers', 'acme/testslow\nacme/testfast', 'fx-testers');
+        await openSettingsFor('Testers');
+        await evaluate(`document.querySelector('#test-access').click()`);
+        await waitFor(`document.querySelector('#settings-message').textContent.includes('Testing 1 of 2: acme/testslow')`);
+        await waitFor(`document.querySelector('#settings-message').textContent.includes('acme/testfast: access confirmed')`);
+        assert.equal(await evaluate(`document.querySelector('#settings-message').textContent.includes('acme/testslow: access confirmed')`), true);
+    } finally {
+        await evaluate(`delete globalThis.__asked; if (document.querySelector('#settings-dialog').open) document.querySelector('#settings-close').click()`);
+        await removeProfile('Testers');
+        await removeProfile('Typed');
+        for (const repo of ['acme/typed', 'acme/testslow', 'acme/testfast']) await clearFixture(repo);
+    }
+});
+
+test('Refresh shows Refreshing while a request is open, and Updated appears after a successful poll', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/busy';
+    await setFixture(repo, { id: 9020, runs: { 9501: fixtureRun(9501, repo, { display_title: 'Busy run' }) }, pages: { 1: [9501] } });
+    try {
+        await resetView();
+        await addProfile('Busy', repo, 'fx-busy');
+        await waitFor(`Boolean(${rowFor('Busy run')})`);
+        await patchFixture(repo, `fixture.delayMs = 1200;`);
+        await evaluate(`document.querySelector('#updated-at').textContent = ''; document.querySelector('#refresh').click()`);
+        assert.deepEqual(await evaluate(`(() => ({ label: document.querySelector('#refresh').textContent, busy: document.querySelector('#refresh').getAttribute('aria-busy') }))()`), { label: 'Refreshing…', busy: 'true' });
+        await waitFor(`document.querySelector('#refresh').textContent === 'Refresh'`);
+        assert.equal(await evaluate(`document.querySelector('#refresh').getAttribute('aria-busy')`), 'false');
+        await waitFor(`document.querySelector('#updated-at').textContent.startsWith('Updated')`);
+    } finally {
+        await removeProfile('Busy');
+        await clearFixture(repo);
+    }
+});
+
+test('Cancel requested explains itself in its title until GitHub reports the run finished', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/cancelok';
+    await setFixture(repo, { id: 9021, runs: { 9601: fixtureRun(9601, repo, { display_title: 'Cancel ok run', status: 'in_progress', conclusion: null }) }, pages: { 1: [9601] } });
+    try {
+        await resetView();
+        await addProfile('CancelOk', repo, 'fx-cancelok');
+        await waitFor(`Boolean(${rowFor('Cancel ok run')})`);
+        await evaluate(`globalThis.__cancelMode = 'ok'; window.confirm = () => true; ${rowFor('Cancel ok run')}.querySelector('.cancel-run').click()`);
+        await waitFor(`${rowFor('Cancel ok run')}.textContent.includes('Cancel requested')`);
+        assert.equal(await evaluate(`[...${rowFor('Cancel ok run')}.querySelectorAll('.run-status span')].some((node) => node.textContent === 'Cancel requested' && node.title.startsWith('Cancel requested:'))`), true);
+    } finally {
+        await removeProfile('CancelOk');
+        await clearFixture(repo);
+    }
+});
+
+test('No matching runs names the active filters, and Clear filters resets them in the page and storage', { skip: !CHROME && 'Chrome not found' }, async () => {
+    const repo = 'acme/filters';
+    await setFixture(repo, { id: 9022, runs: { 9701: fixtureRun(9701, repo, { display_title: 'Filter failing', conclusion: 'failure' }) }, pages: { 1: [9701] } });
+    try {
+        await resetView();
+        await addProfile('Filters', repo, 'fx-filters');
+        await pick('#profile-filter', 'Filters');
+        await waitFor(`Boolean(${rowFor('Filter failing')})`);
+        await setSearch('zz-none');
+        await pick('#repo-filter', repo);
+        await setStatusMenu('show', ['failure']);
+        const reason = () => evaluate(`document.querySelector('#filtered-reason').textContent`);
+        await waitFor(`!document.querySelector('#filtered-empty').hidden`);
+        const text = await reason();
+        for (const part of ['profile Filters', `repository ${repo}`, 'showing only status Failure', 'search “zz-none”']) assert.ok(text.includes(part), `"${text}" names ${part}`);
+        await evaluate(`document.querySelector('#clear-filters').click()`);
+        assert.equal(await evaluate(`document.querySelector('#search').value`), '');
+        assert.equal(await evaluate(`document.querySelector('#profile-filter').value`), 'all');
+        assert.equal(await evaluate(`document.querySelector('#repo-filter').value`), 'all');
+        assert.equal(await statusSummary(), 'All statuses');
+        assert.equal(await evaluate(`document.querySelector('#filtered-empty').hidden`), true);
+        const stored = JSON.parse(await evaluate(`localStorage.getItem(${JSON.stringify(FILTERS_KEY)})`));
+        assert.deepEqual([stored.profile, stored.repo, stored.workflow, stored.branch, stored.statusMode, stored.statuses], ['all', 'all', 'all', 'all', 'show', []]);
+    } finally {
+        await resetView();
+        await removeProfile('Filters');
+        await clearFixture(repo);
+    }
+});
+
+test('the header actions stay inside a 320 px viewport without horizontal page overflow', { skip: !CHROME && 'Chrome not found' }, async () => {
+    try {
+        await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: true }, pageSession);
+        await waitFor(`innerWidth === 320`);
+        const layout = await evaluate(`(() => { const inside = (node) => { const r = node.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth + 1; }; return { pageOverflow: document.documentElement.scrollWidth > innerWidth + 1, newRun: inside(document.querySelector('#new-run')), refresh: inside(document.querySelector('#refresh')), settings: inside(document.querySelector('#settings-open')) }; })()`);
+        assert.deepEqual(layout, { pageOverflow: false, newRun: true, refresh: true, settings: true });
+    } finally {
+        await send('Emulation.clearDeviceMetricsOverride', {}, pageSession);
+    }
+});
+
+test('a denied workflow listing names the missing permission in the form while run polling goes on', { skip: !CHROME && 'Chrome not found' }, async () => {
+    try {
+        await resetView();
+        await evaluate(`globalThis.__dispatchDenyContents = true; window.confirm = () => true; document.querySelector('#new-run').click()`);
+        await waitFor(`document.querySelector('#dispatch-dialog').open`);
+        await evaluate(`var s = document.querySelector('#dispatch-profile'); s.value = [...s.options].find((o) => o.text.startsWith('Work')).value; s.dispatchEvent(new Event('change', {bubbles: true}))`);
+        await waitFor(`document.querySelector('#dispatch-status').textContent.includes('Could not list workflows')`);
+        assert.equal(await evaluate(`document.querySelector('#dispatch-status').textContent.includes('GitHub denied access')`), true, 'the missing permission is named in the form');
+        const runsBefore = await countUrl('/repos/acme/work/actions/runs');
+        await evaluate(`document.querySelector('#dispatch-close').click()`);
+        await pressRefresh();
+        assert.equal(await countUrl('/repos/acme/work/actions/runs') > runsBefore, true, 'run polling goes on');
+        assert.equal(await evaluate(`document.querySelector('#run-list').textContent.includes('Work-only result')`), true);
+    } finally {
+        await evaluate(`globalThis.__dispatchDenyContents = false; if (document.querySelector('#dispatch-dialog').open) document.querySelector('#dispatch-close').click()`);
+    }
+});
+
+// Must stay last: it removes the profiles earlier tests left, then checks a lone profile without a token.
+test('a single profile without a token shows token needed, not the first-time setup page', { skip: !CHROME && 'Chrome not found' }, async () => {
+    await setFixture('acme/lonely', { id: 9023, runs: { 9801: fixtureRun(9801, 'acme/lonely', { display_title: 'Lonely run' }) }, pages: { 1: [9801] } });
+    try {
+        await resetView();
+        for (const name of ['Personal', 'Work', 'Expired']) await removeProfile(name);
+        await addProfile('Lonely', 'acme/lonely', 'fx-lonely');
+        await openSettingsFor('Lonely');
+        await evaluate(`window.confirm = () => true; document.querySelector('#forget-token').click()`);
+        await waitFor(`document.querySelector('#token-needed').textContent.includes('Lonely: token needed')`);
+        await evaluate(`document.querySelector('#settings-close').click()`);
+        assert.equal(await evaluate(`document.querySelector('#setup-empty').hidden`), true, 'the first-time setup page stays hidden');
+        assert.equal(await evaluate(`document.querySelector('#dashboard-content').hidden`), false);
+    } finally {
+        await removeProfile('Lonely');
+        await clearFixture('acme/lonely');
+    }
 });
