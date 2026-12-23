@@ -1,0 +1,37 @@
+name: Release extension
+
+# Publishes <name>-v<manifest version> with <name>.zip once per version.
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: Extension folder
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish the manifest version unless it is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ inputs.name }}
+        run: |
+          version=$(jq -r .version "$NAME/manifest.json")
+          tag="$NAME-v$version"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released"
+            exit 0
+          fi
+          # Exclude rather than list, so a new asset type is never left out.
+          (cd "$NAME" && zip -q -r "../$NAME.zip" . -x '*.test.js' '*.test.cjs' '*.test.mjs' README.md)
+          gh release create "$tag" "$NAME.zip" --target "$GITHUB_SHA" --title "$NAME $version" \
+            --notes "Unzip and load unpacked in brave://extensions. See $NAME/README.md."

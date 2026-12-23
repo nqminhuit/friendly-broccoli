@@ -21,6 +21,10 @@ RUN rm -f etc/themes/light-blue-theme.el
 RUN rm -rf etc/tutorials
 
 COPY emacs/emacs.desktop etc/emacs.desktop
-COPY emacs/emacs.png etc/images/icons/hicolor/{16x16,24x24,32x32,48x48,128x128}/apps/emacs.png
+COPY emacs/emacs.png etc/images/icons/hicolor/16x16/apps/emacs.png
+COPY emacs/emacs.png etc/images/icons/hicolor/24x24/apps/emacs.png
+COPY emacs/emacs.png etc/images/icons/hicolor/32x32/apps/emacs.png
+COPY emacs/emacs.png etc/images/icons/hicolor/48x48/apps/emacs.png
+COPY emacs/emacs.png etc/images/icons/hicolor/128x128/apps/emacs.png
 COPY emacs/emacs.svg etc/images/icons/hicolor/scalable/apps/emacs.svg
 COPY emacs/emacs.ico etc/images/icons/hicolor/scalable/apps/emacs.ico
