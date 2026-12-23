@@ -30,8 +30,5 @@
         }
         return { run: { ...current, ...incoming }, advanced: isAttemptAdvance(previous, next), downgraded: false };
     }
-    function shouldInvalidateJobs(previousAttempt, nextAttempt) {
-        return isAttemptAdvance(previousAttempt, nextAttempt);
-    }
-    return { attemptNumber, isAttemptAdvance, mergeRunMetadata, shouldInvalidateJobs };
+    return { attemptNumber, isAttemptAdvance, mergeRunMetadata };
 });

@@ -1246,7 +1246,7 @@
             expectedRequests += 2 + Math.ceil((detail.total || 0) / 100);
         }
         if (!signal.aborted) state.forceDetailsRefresh = forceRefreshPending;
-        if (signal.aborted || cycleEpoch !== state.epoch) return { results, runs: [], continueMonitoring: false };
+        if (signal.aborted || cycleEpoch !== state.epoch) return { results, continueMonitoring: false };
         const now = Date.now();
         const eligibleNow = profiles.some((profile) => {
             const entry = state.clients.get(profile.id);
@@ -1266,8 +1266,8 @@
             visibleDetailKeys.length > 0 ||
             state.pendingReruns.size > 0 ||
             state.pendingDispatches.size > 0;
-        const nextAt = CimMonitor.nextPollAt(now, expectedRequests, active, cooldowns);
-        return { results, runs: latestRuns, nextAt, continueMonitoring: eligibleNow || cooldowns.length > 0 };
+        const nextAt = monitor.nextPollAt(expectedRequests, active, cooldowns);
+        return { results, nextAt, continueMonitoring: eligibleNow || cooldowns.length > 0 };
     }
     function updateMonitorLabel() {
         const enabled = document.visibilityState === 'visible' && currentProfiles().length > 0;
