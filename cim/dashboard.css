@@ -831,6 +831,9 @@ textarea {
 #dispatch-dialog .dispatch-result:empty {
     display: none;
 }
+#dispatch-dialog [aria-invalid="true"] {
+    border-color: var(--danger);
+}
 #dispatch-dialog .dispatch-result > * {
     min-width: 0;
     max-width: 100%;
