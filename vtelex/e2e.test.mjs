@@ -15,9 +15,17 @@ const CDP_PORT = 19432;
 const WEB_PORT = 19433;
 const SITE = `http://127.0.0.1:${WEB_PORT}/`;
 const OTHER_SITE = `http://localhost:${WEB_PORT}/`;
-const PAGE = '<!doctype html><body><input id=i><textarea id=t></textarea><div id=d contenteditable></div></body>';
+const PAGE = '<!doctype html><body><input id=i><textarea id=t></textarea><div id=d contenteditable></div>'
+    + '<input id=p type=password><input id=e type=email><input id=ro value=ko readonly>'
+    + '<iframe id=f src="/frame"></iframe></body>';
+const FRAME = '<!doctype html><body><input id=fi></body>';
 const FIELDS = ['#i', '#t', '#d'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Polls a check every 100 ms, up to 3 s, and returns its last result.
+async function poll(check, tries = 30) {
+    for (let i = 0; i < tries && !(await check()); i++) await sleep(100);
+    return check();
+}
 
 let chrome, server, ws, profile, extId, sw, page;
 let nextId = 0;
@@ -52,9 +60,11 @@ async function open(url) {
     await sleep(800);
 }
 
-// Types text into the field; \b is Backspace. Returns the field's text with non-breaking spaces as spaces.
-async function type(selector, text, session = page) {
-    await evaluate(session, `document.querySelector('${selector}').focus()`);
+// Types text into the field; \b is Backspace. root is the document the field is in (an iframe's, say).
+// Returns the field's text with non-breaking spaces as spaces.
+async function type(selector, text, session = page, root = 'document') {
+    const el = `${root}.querySelector('${selector}')`;
+    await evaluate(session, `${el}.focus()`);
     for (const ch of text) {
         if (ch === '\b') {
             await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, session);
@@ -65,13 +75,16 @@ async function type(selector, text, session = page) {
         await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, code, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0) }, session);
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch, code }, session);
     }
-    const value = await evaluate(session, `(e => e.tagName === 'DIV' ? e.innerText : e.value)(document.querySelector('${selector}'))`);
+    const value = await evaluate(session, `(e => e.tagName === 'DIV' ? e.innerText : e.value)(${el})`);
     return value.replace(/\u00a0/g, ' ');
 }
 
 before(async () => {
     if (!CHROME) return;
-    server = http.createServer((req, res) => { res.setHeader('content-type', 'text/html'); res.end(PAGE); }).listen(WEB_PORT);
+    server = http.createServer((req, res) => {
+        res.setHeader('content-type', 'text/html');
+        res.end(req.url === '/frame' ? FRAME : PAGE);
+    }).listen(WEB_PORT);
     profile = fs.mkdtempSync(path.join(os.tmpdir(), 'vtelex-e2e-'));
     // Some runner images block Chrome's sandbox (AppArmor user namespaces), so CI runs without it.
     const sandbox = process.env.CI ? ['--no-sandbox'] : [];
@@ -168,10 +181,10 @@ it('shortcuts saved on the options page apply', async () => {
     assert.equal(await type('#i', 'xyz '), 'xin chào ');
 });
 
-async function superSpace(modifiers) {
+async function superSpace(modifiers, session = page) {
     const key = { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, modifiers };
-    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key }, page);
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, page);
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key }, session);
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, session);
     await sleep(200);
 }
 
@@ -212,4 +225,111 @@ it('Shift+Super+Space opens the pad, which types Vietnamese and copies on Enter'
     for (let i = 0; i < 30 && (await padTargets()).length; i++) await sleep(100);
     assert.equal((await padTargets()).length, 0);
     assert.equal(await evaluate(sw, `(async () => (await chrome.storage.local.get('padTest')).padTest)()`), 'tiếng không');
+});
+
+async function setMode(vi) {
+    const want = vi ? 'VI' : 'EN';
+    if ((await badge()) !== want) await toggle();
+    assert.equal(await poll(async () => (await badge()) === want), true);
+}
+
+async function openPad() {
+    await superSpace(META_SHIFT);
+    assert.equal(await poll(async () => (await padTargets()).length === 1), true);
+    const pad = await attach((t) => t.type === 'page' && t.url.endsWith('/pad.html'));
+    await sleep(300);
+    return pad;
+}
+
+async function closePad(pad) {
+    // No keyUp: the keydown closes the window, so a keyUp sent to it never gets an answer.
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, pad);
+    assert.equal(await poll(async () => (await padTargets()).length === 0), true);
+}
+
+const padMode = (pad) => evaluate(pad, `document.getElementById('mode').textContent`);
+
+it('password and email fields are left alone in VI mode, text fields convert', async () => {
+    await open(SITE + 'fields');
+    await setMode(true);
+    assert.equal(await type('#p', 'tieengs'), 'tieengs');
+    assert.equal(await type('#e', 'tieengs'), 'tieengs');
+    assert.equal(await type('#i', 'tieengs'), 'tiếng');
+});
+
+it('read-only fields keep their text in VI mode', async () => {
+    await open(SITE + 'fields');
+    await setMode(true);
+    await evaluate(page, `(e => { e.focus(); e.setSelectionRange(e.value.length, e.value.length); })(document.querySelector('#ro'))`);
+    assert.equal(await type('#ro', 's '), 'ko');
+});
+
+it('Super+Space in a frame flips the site, and the pad keeps its own mode', async () => {
+    await open(SITE + 'with-frame');
+    await setMode(false);
+    const pad = await openPad();
+    await superSpace(META, pad);
+    assert.equal(await poll(async () => (await padMode(pad)) === 'EN'), true);
+    await evaluate(page, `(() => { const f = document.getElementById('f'); f.contentWindow.focus(); f.contentDocument.querySelector('#fi').focus(); })()`);
+    await superSpace(META);
+    assert.equal(await poll(async () => (await badge()) === 'VI'), true);
+    assert.equal(await type('#fi', 'tieengs', page, `document.getElementById('f').contentDocument`), 'tiếng');
+    assert.equal(await padMode(pad), 'EN');
+    await closePad(pad);
+});
+
+it('scripted key events neither flip the mode nor open the pad', async () => {
+    await open(SITE + 'fields');
+    await setMode(false);
+    const fire = (init) => evaluate(page, `document.querySelector('#i').dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify({ key: ' ', code: 'Space', bubbles: true, cancelable: true, ...init })}))`);
+    await fire({ metaKey: true });
+    await fire({ metaKey: true, shiftKey: true });
+    await sleep(500);
+    assert.equal(await badge(), 'EN');
+    assert.equal((await padTargets()).length, 0);
+});
+
+it('options: ignored shortcuts stay in the status, and reset only waits for Save', async () => {
+    await open(`chrome-extension://${extId}/options.html`);
+    const status = () => evaluate(page, `document.getElementById('status').textContent`);
+    const stored = () => evaluate(sw, `(async () => (await chrome.storage.local.get('macros')).macros ?? null)()`);
+    await evaluate(page, `document.getElementById('macros').value += 'k8 = x\\n'; document.getElementById('save').click()`);
+    assert.equal(await poll(async () => /ignored k8/.test(await status())), true);
+    await sleep(2500);
+    assert.match(await status(), /ignored k8/);
+    const saved = await stored();
+    assert.match(saved, /k8 = x/);
+
+    await evaluate(page, `document.getElementById('reset').click()`);
+    assert.equal(await evaluate(page, `document.getElementById('macros').value === vtelexMacros.DEFAULT_MACROS`), true);
+    assert.equal(await stored(), saved);
+
+    await evaluate(page, `document.getElementById('save').click()`);
+    assert.equal(await poll(async () => (await stored()) === null), true);
+});
+
+it('pad shows its mode, and Esc closes it without copying', async () => {
+    await open(SITE + 'fields');
+    const pad = await openPad();
+    assert.equal(await padMode(pad), 'VI');
+    await superSpace(META, pad);
+    assert.equal(await poll(async () => (await padMode(pad)) === 'EN'), true);
+    await evaluate(sw, `chrome.storage.local.remove('padCopy')`);
+    await evaluate(pad, `navigator.clipboard.writeText = async (t) => chrome.storage.local.set({ padCopy: t })`);
+    await type('#pad', 'abc', pad);
+    await closePad(pad);
+    assert.equal(await evaluate(sw, `(async () => (await chrome.storage.local.get('padCopy')).padCopy ?? null)()`), null);
+});
+
+it('a failed copy keeps the pad open with its text and says so', async () => {
+    await open(SITE + 'fields');
+    const pad = await openPad();
+    await evaluate(pad, `navigator.clipboard.writeText = async () => { throw new Error('denied'); }`);
+    assert.equal(await type('#pad', 'tieengs', pad), 'tiếng');
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, pad);
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, pad);
+    assert.equal(await poll(async () => /Copy failed/.test(await evaluate(pad, `document.getElementById('copy-status').textContent`))), true);
+    assert.equal((await padTargets()).length, 1);
+    assert.equal(await evaluate(pad, `document.getElementById('pad').value`), 'tiếng');
+    await closePad(pad);
 });
