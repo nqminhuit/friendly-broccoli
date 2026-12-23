@@ -382,6 +382,7 @@
             content = res.content;
             remember(key, content);
             log('answer', JSON.stringify(content));
+            if (!enabled) return log('drop: switched off meanwhile');
             if (mine !== seq) return log('drop: a newer request replaced this one');
         }
         const now = field.read();
