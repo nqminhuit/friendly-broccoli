@@ -26,6 +26,8 @@
     const INITIALS = new Set('b c ch d đ g gh gi h k kh l m n ng ngh nh p ph qu r s t th tr v x'.split(' '));
     const FINALS = new Set(['c', 'ch', 'm', 'n', 'ng', 'nh', 'p', 't']);
     const STOP_FINALS = new Set(['c', 'ch', 'p', 't']);
+    // After these a syllable can end in "uơ" ("thuở", "huơ"); after others "uo"+w means "ươ".
+    const UO_INITIALS = new Set(['h', 'kh', 'th']);
     const CLUSTERS = ('a ă â e ê i o ô ơ u ư y ai ao au ay âu ây eo êu ia iê iu oa oă oe oi ôi ơi oo ua uâ uê ui uô uơ uy ưa ưi ươ ưu yê ' +
                       'iêu oai oao oay oeo uây uôi uya uyê uyu ươi ươu yêu').split(' ');
     const FINAL_CLUSTERS = 'a ă â e ê i o ô ơ u ư oa oă oe oo uâ uê uô ươ uy iê yê uyê'.split(' ');
@@ -103,6 +105,11 @@
         for (let i = s.start; i < s.end; i++) cluster.push(i);
         let newTone = tone;
         const append = (c, up) => { chars.push(c); upper.push(up); };
+        const vowels = chars.slice(s.start, s.end).join('');
+        const open = s.end === chars.length;
+        const openUo = open && UO_INITIALS.has(chars.slice(0, s.start).join(''));
+        // "ôa" and "ôe" don't exist, so here an "o" is a third vowel ("ngoáo", "ngoèo").
+        const thirdO = k === 'o' && open && (vowels === 'oa' || vowels === 'oe');
 
         if (TONE_KEYS.includes(k) && cluster.length) {
             const t = TONE_KEYS.indexOf(k) + 1;
@@ -123,7 +130,7 @@
             } else {
                 chars[0] = 'đ';
             }
-        } else if ('aeo'.includes(k) && cluster.some((i) => plain(chars[i]) === k)) {
+        } else if (!thirdO && 'aeo'.includes(k) && cluster.some((i) => plain(chars[i]) === k)) {
             const i = cluster.filter((j) => plain(chars[j]) === k).pop();
             if (chars[i] === HAT[k]) {
                 chars[i] = k;
@@ -136,7 +143,13 @@
         } else if (k === 'w') {
             const hooked = cluster.filter((i) => HOOKED.has(chars[i]));
             const uo = cluster.find((i) => plain(chars[i]) === 'u' && plain(chars[i + 1] || '') === 'o' && i + 1 < s.end);
-            if (hooked.length && !(uo !== undefined && hooked.length === 1)) {
+            if (openUo && vowels === 'uo') {
+                chars[s.start + 1] = 'ơ';
+            } else if (openUo && vowels === 'uơ') {
+                chars[s.start + 1] = 'o';
+                undone = true;
+                append(k, key !== k);
+            } else if (hooked.length && !(uo !== undefined && hooked.length === 1)) {
                 hooked.forEach((i) => { chars[i] = PLAIN[chars[i]]; });
                 undone = true;
                 append(k, key !== k);
@@ -155,6 +168,8 @@
                 append('ư', key !== k);
             }
         } else {
+            // Anything after "uơ" makes it "ươ" ("thương", "hươu").
+            if (openUo && vowels === 'uơ') chars[s.start] = 'ư';
             append(k, key !== k);
         }
         // A vowel after the final ("bani") means this is no longer one syllable.
