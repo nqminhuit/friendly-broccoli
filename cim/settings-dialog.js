@@ -22,6 +22,8 @@
     const NEW_CONNECTION = 'New connection';
     const NO_REPOSITORIES = 'Add at least one repository.';
     const NO_TOKEN = 'Enter a personal access token.';
+    const DISCARD_EDITS = 'Discard the unsaved changes to this connection?';
+    const TEST_CANCELLED = 'Access test cancelled.';
 
     function createSettingsController({
         document,
@@ -39,12 +41,13 @@
         onStorageError,
     }) {
         const $ = (id) => document.getElementById(id);
-        const state = { selected: '', editingId: null, busy: false, writeBusy: false, testOperation: null };
+        const state = { selected: '', editingId: null, busy: false, writeBusy: false, testOperation: null, filled: '' };
         const findProfile = (id) => getProfiles().find((profile) => profile.id === id);
         const abortTest = () => state.testOperation?.controller.abort();
 
-        function setMessage(message, kind = '') {
+        function setMessage(message, kind = '', announce = true) {
             const target = $('settings-message');
+            target.setAttribute('aria-live', announce ? 'polite' : 'off');
             target.textContent = message;
             target.className = `settings-message ${kind}`;
         }
@@ -67,6 +70,16 @@
         function show() {
             if (!$(ID.dialog).open) $(ID.dialog).showModal();
         }
+        const formValues = () =>
+            JSON.stringify([$(ID.name).value, $(ID.repositories).value, $(ID.remember).checked, $(ID.token).value]);
+        // Closing already discards edits, so only an open dialog has any to lose.
+        const mayDiscard = () => !$(ID.dialog).open || formValues() === state.filled || confirm(DISCARD_EDITS);
+        // Disabling a focused control drops focus, possibly only at the next frame; leave it alone if the user moved it.
+        function restoreFocus(...targets) {
+            const active = document.activeElement;
+            if (!$(ID.dialog).open || (active !== document.body && !active.disabled)) return;
+            targets.find((target) => !target.disabled)?.focus();
+        }
         function fillForm(profile) {
             $('profile-id').value = profile?.id || '';
             $(ID.name).value = profile?.name || '';
@@ -76,15 +89,26 @@
             $(ID.forget).disabled = !profile?.token;
             $(ID.remove).disabled = !profile;
             $('settings-mode').textContent = profile ? 'Edit connection' : NEW_CONNECTION;
+            state.filled = formValues();
         }
-        function open() {
-            if (!findProfile(state.editingId)) state.editingId = findProfile(state.selected) ? state.selected : null;
+        function open(profileId) {
+            // Click listeners pass an Event here, which matches no profile.
+            const requested = findProfile(profileId);
+            if (requested) {
+                abortTest();
+                state.selected = state.editingId = requested.id;
+            } else if (!findProfile(state.editingId)) state.editingId = findProfile(state.selected) ? state.selected : null;
             sync();
             fillForm(findProfile(state.editingId));
             setMessage('Blank PAT keeps only this profile’s existing token.');
             show();
+            if (requested && !requested.token) $(ID.token).focus();
         }
         function openNew() {
+            if (!mayDiscard()) {
+                $(ID.select).value = state.editingId || '';
+                return;
+            }
             abortTest();
             state.editingId = null;
             sync();
@@ -109,22 +133,29 @@
             setBusy(true);
             const op = startOperation(targetId || 'pending');
             state.testOperation = op;
+            let confirmed = false;
+            let progress = '';
             try {
                 const proposed = validateForm();
                 const client = profile?.token === proposed.token ? clientFor(profile).client : createClient();
                 if (client !== (profile && getClientEntry(profile.id)?.client)) client.reset(proposed.token);
                 const messages = [];
-                for (const repo of proposed.repos) {
+                for (const [index, repo] of proposed.repos.entries()) {
                     if (op.controller.signal.aborted || !isVisible()) break;
                     const [owner, name] = repo.split('/');
+                    progress = `Testing ${index + 1} of ${proposed.repos.length}: ${repo}…`;
+                    // Only the final result is announced, not every step.
+                    setMessage(progress, '', false);
                     try {
                         await client.testRepo(owner, name, op.controller.signal);
                         if (
                             !op.controller.signal.aborted &&
                             profile?.token === proposed.token &&
                             getClientEntry(profile.id)?.client === client
-                        )
+                        ) {
                             getClientEntry(profile.id).suspendedRepos.delete(CimRunStore.repoKey(repo));
+                            confirmed = true;
+                        }
                         messages.push(`${repo}: ${ACCESS_CONFIRMED}`);
                     } catch (error) {
                         if (error.kind === 'cancelled') break;
@@ -143,7 +174,11 @@
                 if (state.testOperation === op) state.testOperation = null;
                 state.busy = false;
                 setBusy(false);
-                onTested();
+                // Whoever aborted may already have replaced the progress text with its own message.
+                if (op.controller.signal.aborted && progress && $('settings-message').textContent === progress)
+                    setMessage(TEST_CANCELLED);
+                restoreFocus($(ID.test));
+                onTested({ confirmed });
             }
         }
         function setBusy(busy) {
@@ -173,6 +208,7 @@
             const rememberToken = $(ID.remember).checked;
             const tokenInput = $(ID.token).value;
             const repositories = $(ID.repositories).value;
+            const origin = $(ID.dialog).contains(document.activeElement) ? document.activeElement : $(ID.save);
             setBusy(true);
             try {
                 const proposedRepos = CimSettings.parseRepositories(repositories);
@@ -192,6 +228,7 @@
                 setMessage(error.message, ERROR);
             } finally {
                 setBusy(false);
+                restoreFocus(origin, $(ID.save));
             }
         }
         async function deleteProfile() {
@@ -211,11 +248,15 @@
                 reportFailure('Could not remove profile from browser storage.');
             } finally {
                 setBusy(false);
+                restoreFocus($(ID.remove), $(ID.select));
             }
         }
         async function forgetToken() {
             const targetId = state.editingId;
-            if (!findProfile(targetId) || state.writeBusy || state.busy) return;
+            const profile = findProfile(targetId);
+            if (!profile || state.writeBusy || state.busy) return;
+            const warning = `Forget the token for ${profile.name}? GitHub shows a token only once, so you will have to paste it again.`;
+            if (!confirm(warning)) return;
             setBusy(true);
             const keepOpen = $(ID.dialog).open;
             try {
@@ -229,6 +270,7 @@
                 reportFailure('Could not remove token from browser storage.');
             } finally {
                 setBusy(false);
+                restoreFocus($(ID.forget), $(ID.token));
             }
         }
 
@@ -241,11 +283,15 @@
         $(ID.forget).addEventListener('click', forgetToken);
         $(ID.remove).addEventListener('click', deleteProfile);
         $(ID.select).addEventListener('change', () => {
-            abortTest();
             if (!$(ID.select).value) {
                 $(ID.create).click();
                 return;
             }
+            if (!mayDiscard()) {
+                $(ID.select).value = state.editingId || '';
+                return;
+            }
+            abortTest();
             state.selected = $(ID.select).value;
             state.editingId = state.selected || null;
             open();
