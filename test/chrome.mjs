@@ -31,10 +31,13 @@ function removeProfile(dir) {
     }
 }
 
+// A process ended by a signal keeps exitCode null, so both are checked.
+const running = (proc) => proc.exitCode === null && proc.signalCode === null;
+
 // Chrome writes its port to DevToolsActivePort in the profile, because --remote-debugging-port=0 picks a free one.
 async function readVersion(profile, proc) {
     const portFile = path.join(profile, 'DevToolsActivePort');
-    for (let i = 0; i < 150 && proc.exitCode === null; i++) {
+    for (let i = 0; i < 150 && running(proc); i++) {
         try {
             const port = fs.readFileSync(portFile, 'utf8').split('\n')[0];
             return await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
@@ -57,14 +60,14 @@ export async function launchChrome({ extensions = [], onEvent = () => {} } = {})
     proc.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
     let ws;
     const abort = (message) => {
-        if (proc.exitCode === null) proc.kill('SIGKILL');
+        if (running(proc)) proc.kill('SIGKILL');
         ws?.close();
         removeProfile(profile);
         return new Error(message);
     };
 
     const version = await readVersion(profile, proc);
-    if (!version) throw abort(`Chrome did not start (exit ${proc.exitCode}):\n${stderr}`);
+    if (!version) throw abort(`Chrome did not start (exit ${proc.exitCode ?? proc.signalCode}):\n${stderr}`);
 
     const pending = new Map();
     let nextId = 0;
@@ -94,11 +97,11 @@ export async function launchChrome({ extensions = [], onEvent = () => {} } = {})
         else call.resolve(message.result);
     };
     ws.onclose = () => failPending('the DevTools socket closed');
-    proc.once('exit', (code) => failPending(`Chrome exited (code ${code})`));
+    proc.once('exit', (code, signal) => failPending(`Chrome exited (${code ?? signal})`));
 
     // Rejects at once when Chrome or the socket is gone, so a dead browser fails a test instead of hanging it.
     const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-        if (ws.readyState !== WebSocket.OPEN || proc.exitCode !== null) {
+        if (ws.readyState !== WebSocket.OPEN || !running(proc)) {
             reject(new Error(`${method}: Chrome is not running`));
             return;
         }
@@ -139,7 +142,7 @@ export async function launchChrome({ extensions = [], onEvent = () => {} } = {})
     };
 
     const close = async () => {
-        if (proc.exitCode === null) {
+        if (running(proc)) {
             const exited = new Promise((resolve) => proc.once('exit', resolve));
             // Not awaited: a wedged Chrome may never answer, and the kill below covers that.
             send('Browser.close').catch(() => {});
