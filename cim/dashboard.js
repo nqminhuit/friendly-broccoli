@@ -10,6 +10,15 @@
     const FILTER_SELECTS = { profile: 'profile-filter', repo: 'repo-filter', workflow: 'workflow-filter', branch: 'branch-filter' };
     const CANCELLED = 'cancelled';
     const WORKFLOW_RUN = 'Workflow run';
+    const ERROR = 'error';
+    const PERMISSION = 'permission';
+    const NOT_FOUND = 'not-found';
+    const SUCCESS = 'success';
+    const FAILURE = 'failure';
+    const UNKNOWN = 'unknown';
+    const STATUS_MENU = 'status-menu';
+    const QUIET_BUTTON = 'button quiet';
+    const PENDING_CLASS = 'rerun-pending';
     const RERUN_PENDING = 'Rerun requested—waiting for new attempt.';
     const RERUN_UNCERTAIN = 'Request may have been accepted; check GitHub before retrying.';
     const CANCEL_REQUESTED = 'Cancel requested';
@@ -18,8 +27,6 @@
     const { ACTIVE_RUN_STATUSES: activeStates, safeGitHubUrl } = globalThis.CimGitHubRules;
     const state = {
         profiles: [],
-        selected: '',
-        editingId: null,
         profileFilter: ALL,
         clients: new Map(),
         operations: new Set(),
@@ -28,15 +35,15 @@
         loading: false,
         initialLoading: false,
         epoch: 0,
-        settingsBusy: false,
-        writeBusy: false,
         dispatchController: null,
     };
+    const pageVisible = () => document.visibilityState === 'visible';
+    const isAccessError = (error) => error.kind === PERMISSION || error.kind === NOT_FOUND;
     const monitor = new CimMonitor.ForegroundMonitor({
         cycle: refreshLatest,
         onCycle: (error, result) => {
             state.initialLoading = false;
-            if (error) setFeedback(`${error.message} Previous successful results are kept.`, 'error');
+            if (error) setFeedback(`${error.message} Previous successful results are kept.`, ERROR);
             else {
                 setFeedback('', '');
                 for (const [key, item] of result.results) {
@@ -48,7 +55,7 @@
             dropPendingFilters();
             updateMonitorLabel();
         },
-        isVisible: () => document.visibilityState === 'visible',
+        isVisible: pageVisible,
     });
 
     function setFeedback(message, kind = '') {
@@ -56,11 +63,6 @@
         target.textContent = message;
         target.className = `feedback ${kind}`;
         target.hidden = !message;
-    }
-    function setSettingsMessage(message, kind = '') {
-        const target = $('settings-message');
-        target.textContent = message;
-        target.className = `settings-message ${kind}`;
     }
     const MONITOR_OK = 'Monitoring while open';
     // Healthy state shows only a dot (text kept for title and screen readers); actionable states keep visible text.
@@ -78,7 +80,7 @@
         else element.removeAttribute('title');
     }
     function reportStorageError(message) {
-        setFeedback(message, 'error');
+        setFeedback(message, ERROR);
         setMonitorLabel('Settings storage error', false);
     }
     function currentProfiles() {
@@ -142,7 +144,7 @@
     function updateStatusMenu() {
         const { mode, labels } = readStatusMenu();
         const verb = mode === HIDE ? 'Hide' : 'Show';
-        $('status-menu').querySelector('summary').textContent = !labels.length
+        $(STATUS_MENU).querySelector('summary').textContent = !labels.length
             ? 'All statuses'
             : labels.length <= 2
               ? `${verb}: ${labels.join(', ')}`
@@ -156,7 +158,7 @@
     }
     function statusOf(run) {
         if (run.status === COMPLETED) {
-            const conclusion = run.conclusion || 'unknown';
+            const conclusion = run.conclusion || UNKNOWN;
             const labels = {
                 success: 'Success',
                 failure: 'Failure',
@@ -168,7 +170,7 @@
             };
             return {
                 label: labels[conclusion] || `Completed · ${conclusion.replaceAll('_', ' ')}`,
-                kind: conclusion === 'success' ? 'success' : conclusion === 'failure' || conclusion === 'timed_out' ? 'failure' : 'neutral',
+                kind: conclusion === SUCCESS ? SUCCESS : conclusion === FAILURE || conclusion === 'timed_out' ? FAILURE : 'neutral',
                 conclusion,
             };
         }
@@ -333,11 +335,11 @@
             const detail = runStore.details.get(key);
             const pending = runStore.pendingReruns.get(key);
             if (pending) {
-                const pendingNode = text(statusNode, 'span', pending.ambiguous ? 'Rerun uncertain' : 'Rerun pending', 'rerun-pending');
+                const pendingNode = text(statusNode, 'span', pending.ambiguous ? 'Rerun uncertain' : 'Rerun pending', PENDING_CLASS);
                 pendingNode.title = pending.message;
             }
             const cancel = runStore.pendingCancels.get(key);
-            if (cancel && !cancel.inFlight) text(statusNode, 'span', CANCEL_REQUESTED, 'rerun-pending');
+            if (cancel && !cancel.inFlight) text(statusNode, 'span', CANCEL_REQUESTED, PENDING_CLASS);
             const actions = document.createElement('div');
             actions.className = 'run-actions';
             if (activeStates.has(run.status)) {
@@ -398,13 +400,13 @@
         return shown.map(([key]) => key);
     }
     function jobState(job) {
-        return job.conclusion || job.status || 'unknown';
+        return job.conclusion || job.status || UNKNOWN;
     }
-    const STEP_FAILURES = new Set(['failure', 'timed_out', 'cancelled', 'startup_failure', 'action_required']);
+    const STEP_FAILURES = new Set([FAILURE, 'timed_out', CANCELLED, 'startup_failure', 'action_required']);
     function stepTone(step) {
         return step.status === 'in_progress'
             ? 'step-current'
-            : step.conclusion === 'success'
+            : step.conclusion === SUCCESS
               ? 'step-success'
               : STEP_FAILURES.has(step.conclusion)
                 ? 'step-failure'
@@ -452,7 +454,7 @@
         text(head, 'strong', jobStatus, 'detail-job-status').title = jobStatus;
         const refreshButton = document.createElement('button');
         refreshButton.type = 'button';
-        refreshButton.className = 'button quiet';
+        refreshButton.className = QUIET_BUTTON;
         refreshButton.textContent = 'Refresh details';
         refreshButton.dataset.focusKey = `${runKey(item.profileId, item.repo, item.run)}:refresh`;
         refreshButton.disabled = detail.loading;
@@ -465,7 +467,7 @@
         if (detail.error) text(panel, 'p', `${detail.stale ? 'Showing stale details. ' : ''}${detail.error}`, 'detail-error');
         const key = runKey(item.profileId, item.repo, item.run);
         const tracked = runStore.pendingReruns.get(key);
-        if (tracked) text(panel, 'p', tracked.message, 'rerun-pending');
+        if (tracked) text(panel, 'p', tracked.message, PENDING_CLASS);
         // A cached empty snapshot stays on screen while it refreshes; only an unresolved
         // first fetch (nothing loaded yet) has to withhold the empty notice.
         if ((!detail.loading || detail.loaded) && !detail.error && jobs.length === 0)
@@ -496,7 +498,7 @@
                 list.className = 'step-list';
                 for (const step of steps) {
                     const line = document.createElement('li');
-                    const stepStatus = step.conclusion || step.status || 'unknown';
+                    const stepStatus = step.conclusion || step.status || UNKNOWN;
                     const stepName = step.name || 'Unnamed step';
                     text(line, 'span', stepName, 'step-name').title = stepName;
                     text(line, 'span', stepStatus, `step-status ${stepTone(step)}`);
@@ -516,7 +518,7 @@
         ]) {
             const button = document.createElement('button');
             button.type = 'button';
-            button.className = 'button quiet';
+            button.className = QUIET_BUTTON;
             button.textContent = label;
             button.dataset.focusKey = `${key}:${failedOnly ? 'failed' : 'all'}`;
             const reason = rerunBlockReason(run, { failedOnly, jobs, now: Date.now() });
@@ -530,7 +532,7 @@
         if (tracked?.ambiguous) {
             const acknowledge = document.createElement('button');
             acknowledge.type = 'button';
-            acknowledge.className = 'button quiet';
+            acknowledge.className = QUIET_BUTTON;
             acknowledge.dataset.focusKey = `${key}:acknowledge`;
             acknowledge.textContent = 'I checked GitHub; allow another request';
             acknowledge.addEventListener('click', () => {
@@ -592,7 +594,7 @@
             !live ||
             !detail?.expanded ||
             (detail.permissionDenied && !runStore.pendingReruns.get(key) && !activeStates.has(live.run.status)) ||
-            document.visibilityState !== 'visible' ||
+            !pageVisible() ||
             state.detailOperations.has(key)
         )
             return 0;
@@ -676,7 +678,7 @@
         } catch (error) {
             if (current() && error.kind !== CANCELLED) {
                 detail.error = error.message || 'Could not load run details.';
-                if (error.kind === 'permission' || error.kind === 'not-found') {
+                if (isAccessError(error)) {
                     detail.permissionDenied = true;
                     detail.refreshAfterAttempt = false;
                 }
@@ -699,7 +701,7 @@
             detail.rerunBusy ||
             runStore.pendingReruns.has(key) ||
             !profile ||
-            document.visibilityState !== 'visible' ||
+            !pageVisible() ||
             rerunBlockReason(item.run, { failedOnly, jobs: detail.jobs, now: Date.now() })
         )
             return;
@@ -773,7 +775,7 @@
         const key = runKey(item.profileId, item.repo, item.run),
             profile = state.profiles.find((candidate) => candidate.id === item.profileId),
             live = runStore.runs.get(key)?.run;
-        if (!profile || document.visibilityState !== 'visible' || !canCancel(live, runStore.pendingCancels.get(key), Date.now())) return;
+        if (!profile || !pageVisible() || !canCancel(live, runStore.pendingCancels.get(key), Date.now())) return;
         const warning = `Cancel this run?\n\n${profile.name} · ${item.repo}\n${workflowName(live)} · ${live.head_branch || 'ref unavailable'} · #${live.run_number ?? '—'}\n\nSteps with if: always() still run before it stops.`;
         if (!confirm(warning)) return;
         const entry = clientFor(profile),
@@ -797,9 +799,9 @@
             if (runStore.pendingCancels.get(key) === tracked) runStore.pendingCancels.delete(key);
             if (!owned() || (error.kind === CANCELLED && !error.ambiguous)) return;
             if (error.ambiguous)
-                setFeedback('The cancel request may not have reached GitHub; check the run and try again if it is still going.', 'error');
-            else if (error.status === 409) setFeedback('GitHub could not cancel this run; it may have already finished.', 'error');
-            else setFeedback(error.message, 'error');
+                setFeedback('The cancel request may not have reached GitHub; check the run and try again if it is still going.', ERROR);
+            else if (error.status === 409) setFeedback('GitHub could not cancel this run; it may have already finished.', ERROR);
+            else setFeedback(error.message, ERROR);
         } finally {
             done(op);
             render();
@@ -821,7 +823,7 @@
         if (!owned) return;
         const key = runKey(profileId, repo, { id: runId });
         // Hidden dashboards never fire the pin GET; memory tracking resumes on visible poll.
-        if (document.visibilityState !== 'visible') {
+        if (!pageVisible()) {
             if (pinOwned(profileId, repo, token)) runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: 0 });
             return;
         }
@@ -866,7 +868,7 @@
         } catch (error) {
             if (controller.signal.aborted) return;
             if (state.pinOperations.get(key)?.controller !== controller || !pinOwned(profileId, repo, token)) return;
-            if (error?.kind === 'cancelled') return;
+            if (error?.kind === CANCELLED) return;
             // A fresh accepted run 404 is eventual consistency: keep a bounded
             // transient queued row and retry, never suspend the whole repository.
             const tracked = runStore.pendingDispatches.get(key);
@@ -879,7 +881,7 @@
     }
     // Rebuilds the options from the loaded runs, keeping the current choices.
     function drawFilterOptions() {
-        const profileSelect = $('profile-filter');
+        const profileSelect = $(FILTER_SELECTS.profile);
         profileSelect.replaceChildren(
             new Option('All profiles', ALL),
             ...state.profiles.map((profile) => new Option(profile.name, profile.id))
@@ -951,8 +953,8 @@
             if (!applied.downgraded) settle(key, runStore.runs.get(key).run, tracked);
         } catch (error) {
             if (error.kind === CANCELLED || signal.aborted || epoch !== state.epoch) return 1;
-            if (error.kind === 'not-found' && notFound) notFound(key, tracked);
-            else if (error.kind === 'permission' || error.kind === 'not-found') entry.suspendedRepos.add(repoKey(repo));
+            if (error.kind === NOT_FOUND && notFound) notFound(key, tracked);
+            else if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
         }
         return 1;
     }
@@ -1040,7 +1042,7 @@
                     results.set(key, { runs: value.runs });
                 } catch (error) {
                     if (error.kind === CANCELLED || signal.aborted || cycleEpoch !== state.epoch) continue;
-                    if (error.kind === 'permission' || error.kind === 'not-found') entry.suspendedRepos.add(repoKey(repo));
+                    if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
                     results.set(key, { error });
                 }
             }
@@ -1051,7 +1053,7 @@
             { pending: runStore.pendingDispatches, policy: { settle: settleDispatch, notFound: retryDispatch } },
         ];
         const cycle = { signal, epoch: cycleEpoch };
-        if (document.visibilityState === 'visible') {
+        if (pageVisible()) {
             dropped = droppedRuns(listedRepos, listedRuns);
             for (const { pending, policy } of kinds)
                 for (const [key, tracked] of [...pending]) {
@@ -1106,7 +1108,7 @@
         return { results, nextAt, continueMonitoring: eligibleNow || cooldowns.length > 0 };
     }
     function updateMonitorLabel() {
-        const enabled = document.visibilityState === 'visible' && currentProfiles().length > 0;
+        const enabled = pageVisible() && currentProfiles().length > 0;
         const clients = state.profiles.map((profile) => state.clients.get(profile.id)).filter(Boolean);
         const needsToken = clients.filter(({ client }) => client.authInvalid).length;
         const gatedRepos = clients.reduce((count, entry) => count + entry.suspendedRepos.size, 0);
@@ -1128,150 +1130,6 @@
                     : MONITOR_OK;
         setMonitorLabel(monitorText, monitorText === MONITOR_OK);
     }
-    function syncProfileUI() {
-        const select = $('profile-select');
-        select.replaceChildren(
-            new Option('Select a saved profile…', ''),
-            ...state.profiles.map((profile) => new Option(`${profile.name} · ${profile.repos.length} repositories`, profile.id))
-        );
-        if (!state.profiles.some((profile) => profile.id === state.selected)) state.selected = state.profiles[0]?.id || '';
-        select.value = state.editingId === null ? '' : state.editingId;
-        $('profile-delete').disabled = !state.editingId || !selectedProfileForEdit();
-        $('forget-token').disabled = !state.editingId || !selectedProfileForEdit()?.token;
-    }
-    function selectedProfileForEdit() {
-        return state.profiles.find((profile) => profile.id === state.editingId);
-    }
-    function openSettings() {
-        if (!state.profiles.some((profile) => profile.id === state.editingId))
-            state.editingId = state.profiles.some((profile) => profile.id === state.selected) ? state.selected : null;
-        syncProfileUI();
-        const profile = selectedProfileForEdit();
-        $('profile-id').value = profile?.id || '';
-        $('profile-name').value = profile?.name || '';
-        $('repositories').value = profile?.repos.join('\n') || '';
-        $('remember').checked = profile?.rememberToken === true;
-        $('token').value = '';
-        $('forget-token').disabled = !profile?.token;
-        $('profile-delete').disabled = !profile;
-        $('settings-mode').textContent = profile ? 'Edit connection' : 'New connection';
-        setSettingsMessage('Blank PAT keeps only this profile’s existing token.', '');
-        if (!$('settings-dialog').open) $('settings-dialog').showModal();
-    }
-    function validateForm() {
-        const parsed = CimSettings.parseRepositories($('repositories').value);
-        if (parsed.errors.length) throw new Error(parsed.errors.join('\n'));
-        if (!parsed.repos.length) throw new Error('Add at least one repository.');
-        const token = $('token').value.trim() || (state.editingId ? selectedProfileForEdit()?.token : '') || '';
-        if (!token) throw new Error('Enter a personal access token.');
-        return { repos: parsed.repos, token };
-    }
-    async function testAccess() {
-        if (state.settingsBusy) return;
-        const targetId = state.editingId;
-        const profile = targetId ? state.profiles.find((item) => item.id === targetId) : null;
-        state.settingsBusy = true;
-        setEditorBusy(true);
-        const op = operation(targetId || 'pending');
-        state.testOperation = op;
-        try {
-            const proposed = validateForm();
-            const client = profile?.token === proposed.token ? clientFor(profile).client : new CimApi.GitHubClient();
-            if (client !== (profile && state.clients.get(profile.id)?.client)) client.reset(proposed.token);
-            const messages = [];
-            for (const repo of proposed.repos) {
-                if (op.controller.signal.aborted || document.visibilityState !== 'visible') break;
-                const [owner, name] = repo.split('/');
-                try {
-                    await client.testRepo(owner, name, op.controller.signal);
-                    if (
-                        !op.controller.signal.aborted &&
-                        profile?.token === proposed.token &&
-                        state.clients.get(profile.id)?.client === client
-                    )
-                        state.clients.get(profile.id).suspendedRepos.delete(repoKey(repo));
-                    messages.push(`${repo}: access confirmed`);
-                } catch (error) {
-                    if (error.kind === CANCELLED) break;
-                    messages.push(`${repo}: ${error.message}`);
-                }
-            }
-            if (!op.controller.signal.aborted)
-                setSettingsMessage(
-                    messages.join('\n') || 'Access test cancelled while the dashboard was hidden.',
-                    messages.every((message) => message.endsWith('access confirmed')) ? 'success' : 'error'
-                );
-        } catch (error) {
-            if (!op.controller.signal.aborted) setSettingsMessage(error.message, 'error');
-        } finally {
-            done(op);
-            if (state.testOperation === op) state.testOperation = null;
-            state.settingsBusy = false;
-            setEditorBusy(false);
-            updateMonitorLabel();
-        }
-    }
-    function setEditorBusy(busy) {
-        for (const id of [
-            'profile-select',
-            'profile-new',
-            'profile-name',
-            'repositories',
-            'token',
-            'remember',
-            'forget-token',
-            'profile-delete',
-            'save-settings',
-            'test-access',
-        ])
-            $(id).disabled = busy;
-        if (!busy) syncProfileUI();
-    }
-    async function saveProfile(event) {
-        event.preventDefault();
-        if (state.writeBusy || state.settingsBusy) return;
-        state.testOperation?.controller.abort();
-        const targetId = state.editingId;
-        const name = $('profile-name').value;
-        const rememberToken = $('remember').checked;
-        const tokenInput = $('token').value;
-        const repositories = $('repositories').value;
-        setEditorBusy(true);
-        try {
-            const proposedRepos = CimSettings.parseRepositories(repositories);
-            if (proposedRepos.errors.length) throw new Error(proposedRepos.errors.join('\n'));
-            if (!proposedRepos.repos.length) throw new Error('Add at least one repository.');
-            if (!tokenInput.trim() && !targetId) throw new Error('Enter a personal access token.');
-            const saved = await runWrite(() =>
-                settingsStore.saveProfile({ id: targetId || undefined, name, repos: proposedRepos.repos, rememberToken, tokenInput })
-            );
-            $('token').value = '';
-            state.selected = saved.id;
-            state.editingId = saved.id;
-            syncProfileUI();
-            $('settings-dialog').close();
-            setFeedback('Connection saved. Run monitoring is read-only; reruns require Actions write permission.', '');
-        } catch (error) {
-            setSettingsMessage(error.message, 'error');
-        } finally {
-            setEditorBusy(false);
-        }
-    }
-    async function runWrite(write) {
-        if (state.writeBusy) throw new Error('A settings change is already in progress.');
-        state.writeBusy = true;
-        try {
-            return await write();
-        } finally {
-            state.writeBusy = false;
-            try {
-                await loadSettings();
-            } catch {
-                setSettingsMessage('Settings could not be reloaded after the storage change.', 'error');
-                reportStorageError('Settings could not be reloaded after the storage change.');
-            }
-        }
-    }
     async function applySettings(profiles) {
         const incoming = new Map(profiles.map((profile) => [profile.id, profile]));
         const previous = new Map(state.profiles.map((profile) => [profile.id, profile]));
@@ -1285,7 +1143,7 @@
             state.profiles = profiles;
             for (const item of runStore.runs.values()) item.profileName = incoming.get(item.profileId)?.name || item.profileName;
             update();
-            syncProfileUI();
+            settingsDialog.sync();
             updateMonitorLabel();
             return;
         }
@@ -1318,7 +1176,6 @@
             else runStore.dropProfile(id);
         }
         state.profiles = profiles;
-        if (!incoming.has(state.selected)) state.selected = profiles[0]?.id || ALL;
         // Dispatch lifecycle invalidates after the snapshot is replaced so the form
         // reads new profiles; every changed target (token, repos, deletion) is covered.
         for (const id of changed) {
@@ -1328,11 +1185,11 @@
                 /* Dispatch form clears only its changed target. */
             }
         }
-        state.initialLoading = profiles.some((profile) => profile.token && profile.repos.length) && document.visibilityState === 'visible';
+        state.initialLoading = profiles.some((profile) => profile.token && profile.repos.length) && pageVisible();
         update();
-        syncProfileUI();
+        settingsDialog.sync();
         updateMonitorLabel();
-        if (!state.initialLoading && (document.visibilityState === 'visible' || !currentProfiles().length)) dropPendingFilters();
+        if (!state.initialLoading && (pageVisible() || !currentProfiles().length)) dropPendingFilters();
         if (currentProfiles().length) void monitor.start();
     }
     const loadSettings = CimSettings.createSnapshotLoader(() => settingsStore.load(), applySettings);
@@ -1340,7 +1197,7 @@
         if (state.loading) return;
         state.loading = true;
         render();
-        const selected = $('profile-filter').value;
+        const selected = $(FILTER_SELECTS.profile).value;
         const targets = runStore.historyTargets(selected === ALL ? null : selected);
         const errors = [];
         const controller = new AbortController();
@@ -1352,7 +1209,7 @@
         state.operations.add(op);
         try {
             for (const [key, url] of targets) {
-                if (controller.signal.aborted || document.visibilityState !== 'visible') break;
+                if (controller.signal.aborted || !pageVisible()) break;
                 const { profileId: id, repo: lowerRepo } = parseKey(key);
                 const profile = state.profiles.find((item) => item.id === id);
                 const entry = state.clients.get(id);
@@ -1369,7 +1226,7 @@
                     runStore.historyStarted.add(key);
                 } catch (error) {
                     if (error.kind === CANCELLED) break;
-                    if (error.kind === 'permission' || error.kind === 'not-found') entry.suspendedRepos.add(repoKey(repo));
+                    if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
                     errors.push(`${profile.name} · ${repo}: ${error.message}`);
                 }
             }
@@ -1378,90 +1235,27 @@
             state.loading = false;
             update();
         }
-        if (errors.length) setFeedback(errors.join('\n'), 'error');
+        if (errors.length) setFeedback(errors.join('\n'), ERROR);
     }
-    async function deleteProfile() {
-        const targetId = state.editingId;
-        const profile = state.profiles.find((item) => item.id === targetId);
-        if (!profile || state.writeBusy || state.settingsBusy || !confirm(`Remove ${profile.name} and its saved connection settings?`))
-            return;
-        setEditorBusy(true);
-        const keepOpen = $('settings-dialog').open;
-        try {
-            await runWrite(() => settingsStore.deleteProfile(targetId));
-            $('token').value = '';
-            state.editingId = state.profiles.some((item) => item.id === state.selected) ? state.selected : null;
-            if (keepOpen) openSettings();
-            else state.editingId = null;
-            setSettingsMessage('Profile removed.', 'success');
-        } catch {
-            setSettingsMessage('Could not remove profile from browser storage.', 'error');
-            reportStorageError('Could not remove profile from browser storage.');
-        } finally {
-            setEditorBusy(false);
-        }
-    }
-    async function forgetToken() {
-        const targetId = state.editingId;
-        const profile = state.profiles.find((item) => item.id === targetId);
-        if (!profile || state.writeBusy || state.settingsBusy) return;
-        setEditorBusy(true);
-        const keepOpen = $('settings-dialog').open;
-        try {
-            await runWrite(() => settingsStore.forgetToken(targetId));
-            $('token').value = '';
-            $('remember').checked = false;
-            state.editingId = targetId;
-            if (keepOpen) openSettings();
-            setSettingsMessage('Token removed from session and device storage. Profile and repositories remain.', 'success');
-        } catch {
-            setSettingsMessage('Could not remove token from browser storage.', 'error');
-            reportStorageError('Could not remove token from browser storage.');
-        } finally {
-            setEditorBusy(false);
-        }
-    }
-    $('settings-open').addEventListener('click', openSettings);
-    $('setup-open').addEventListener('click', openSettings);
-    $('settings-close').addEventListener('click', () => {
-        state.testOperation?.controller.abort();
-        $('settings-dialog').close();
+    const settingsDialog = CimSettingsDialog.createSettingsController({
+        document,
+        store: settingsStore,
+        getProfiles: () => state.profiles,
+        getClientEntry: (id) => state.clients.get(id) || null,
+        clientFor,
+        createClient: () => new CimApi.GitHubClient(),
+        startOperation: operation,
+        endOperation: done,
+        reload: () => loadSettings(),
+        isVisible: pageVisible,
+        onTested: updateMonitorLabel,
+        onSaved: () => setFeedback('Connection saved. Run monitoring is read-only; reruns require Actions write permission.', ''),
+        onStorageError: reportStorageError,
     });
-    $('settings-form').addEventListener('submit', saveProfile);
-    $('test-access').addEventListener('click', testAccess);
-    $('forget-token').addEventListener('click', forgetToken);
-    $('profile-delete').addEventListener('click', deleteProfile);
-    $('profile-select').addEventListener('change', () => {
-        state.testOperation?.controller.abort();
-        if (!$('profile-select').value) {
-            $('profile-new').click();
-            return;
-        }
-        state.selected = $('profile-select').value;
-        state.editingId = state.selected || null;
-        openSettings();
-    });
-    $('profile-new').addEventListener('click', () => {
-        state.testOperation?.controller.abort();
-        state.editingId = null;
-        syncProfileUI();
-        $('profile-select').value = '';
-        $('profile-id').value = '';
-        $('profile-name').value = '';
-        $('repositories').value = '';
-        $('token').value = '';
-        $('remember').checked = false;
-        $('forget-token').disabled = true;
-        $('profile-delete').disabled = true;
-        $('settings-mode').textContent = 'New connection';
-        setSettingsMessage('Enter a PAT for this new profile. Blank PAT keeps only this profile’s existing token.', '');
-        if (!$('settings-dialog').open) $('settings-dialog').showModal();
-    });
-    for (const id of ['profile-name', 'repositories', 'token', 'remember'])
-        $(id).addEventListener('input', () => state.testOperation?.controller.abort());
-    $('remember').addEventListener('change', () => state.testOperation?.controller.abort());
-    $('profile-filter').addEventListener('change', () => {
-        state.profileFilter = $('profile-filter').value;
+    $('settings-open').addEventListener('click', settingsDialog.open);
+    $('setup-open').addEventListener('click', settingsDialog.open);
+    $(FILTER_SELECTS.profile).addEventListener('change', () => {
+        state.profileFilter = $(FILTER_SELECTS.profile).value;
         onFilterChange('profile');
     });
     $('refresh').addEventListener('click', () => {
@@ -1472,19 +1266,19 @@
     $('older').addEventListener('click', () => {
         void loadOlder();
     });
-    $('status-menu').addEventListener('change', () => {
+    $(STATUS_MENU).addEventListener('change', () => {
         updateStatusMenu();
         saveFilters();
         update();
     });
-    $('status-menu').addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && $('status-menu').open) {
-            $('status-menu').open = false;
-            $('status-menu').querySelector('summary').focus();
+    $(STATUS_MENU).addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && $(STATUS_MENU).open) {
+            $(STATUS_MENU).open = false;
+            $(STATUS_MENU).querySelector('summary').focus();
         }
     });
     document.addEventListener('click', (event) => {
-        if (!$('status-menu').contains(event.target)) $('status-menu').open = false;
+        if (!$(STATUS_MENU).contains(event.target)) $(STATUS_MENU).open = false;
     });
     $('search').addEventListener('input', update);
     for (const [key, id] of Object.entries(FILTER_SELECTS))
@@ -1523,10 +1317,10 @@
             )
         )
             return;
-        if (state.writeBusy) return;
+        if (settingsDialog.isWriting()) return;
         clearTimeout(storageTimer);
         storageTimer = setTimeout(() => {
-            if (state.writeBusy) return;
+            if (settingsDialog.isWriting()) return;
             void loadSettings().catch(() => reportStorageError('Could not reload changed profile settings from browser storage.'));
         }, 60);
     });
@@ -1537,7 +1331,7 @@
                 getProfiles: () => currentProfiles(),
                 getClientEntry: (id) => state.clients.get(id) || null,
                 onDispatched: (info) => pinDispatchedRun(info),
-                isVisible: () => document.visibilityState === 'visible',
+                isVisible: pageVisible,
             });
         } catch {
             /* Dispatch stays unavailable without breaking monitoring. */
@@ -1547,7 +1341,7 @@
         try {
             state.dispatchController?.open();
         } catch {
-            setFeedback('New run is unavailable.', 'error');
+            setFeedback('New run is unavailable.', ERROR);
         }
     });
     restoreFilters();
