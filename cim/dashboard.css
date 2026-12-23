@@ -806,7 +806,7 @@ textarea {
     border-bottom: 1px solid var(--line);
 }
 #dispatch-dialog .dispatch-body {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-height: 0;
     overflow-x: hidden;
     overflow-y: auto;
@@ -814,6 +814,25 @@ textarea {
     scroll-padding: 8px;
     padding: 2px 25px 18px;
     overflow-wrap: anywhere;
+}
+/* Outside the scrolling body so outcomes stay visible; the body gives way and the footer never moves. */
+#dispatch-dialog .dispatch-strip {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: 30dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0 25px;
+    overflow-wrap: anywhere;
+}
+#dispatch-dialog .dispatch-strip:has(> :not([hidden], :empty)) {
+    border-top: 1px solid var(--line);
+}
+#dispatch-dialog .dispatch-result:empty {
+    display: none;
+}
+#dispatch-dialog [aria-invalid="true"] {
+    border-color: var(--danger);
 }
 #dispatch-dialog .dispatch-result > * {
     min-width: 0;

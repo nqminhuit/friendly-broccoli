@@ -1,13 +1,41 @@
 (function (root, factory) {
     const node = typeof module !== 'undefined' && module.exports;
-    const dispatch = factory(node ? require('./github-rules.js') : root.CimGitHubRules);
+    const Rules = node ? require('./github-rules.js') : root.CimGitHubRules;
+    const dispatch = factory(Rules, node ? require('./workflow-schema.js') : root.CimWorkflowSchema);
     if (node) module.exports = dispatch;
     root.CimDispatch = dispatch;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (Rules) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Rules, Schema) {
     const MAX_WORKFLOWS = 500;
     const UNCERTAIN_ACK = 'I checked GitHub; allow another request';
     const TEXTAREA_MIN_LINES = 2;
     const TEXTAREA_MAX_LINES = 10;
+    const ID = {
+        dialog: 'dispatch-dialog', profile: 'dispatch-profile', repo: 'dispatch-repo', workflow: 'dispatch-workflow', ref: 'dispatch-ref',
+        load: 'dispatch-load', start: 'dispatch-start', inputs: 'dispatch-inputs', note: 'dispatch-schema-note',
+    };
+    const ACTIVE = 'active';
+    const REPO_GONE = 'This repository is no longer in the selected profile.';
+    const WORKFLOW_DISABLED = 'This workflow is disabled and cannot be started.';
+    const FIX_INPUTS = 'Fix the highlighted inputs before starting.';
+    const UNCERTAIN_STATUS = 'Request may have been accepted; check GitHub before retrying.';
+    const VERIFY_LINK = 'Open workflow on GitHub to verify ↗';
+
+    const own = (object, key) => (Object.prototype.hasOwnProperty.call(object, key) ? object[key] : '');
+
+    function sameTarget(a, b) {
+        return Boolean(a && b) && a.profileId === b.profileId && a.repo === b.repo && a.workflowId === b.workflowId && a.ref === b.ref;
+    }
+
+    function targetKey(target) {
+        return `${target.profileId}|${target.repo}|${target.workflowId}|${target.ref}`;
+    }
+
+    // A draft value only comes back if the input can still hold it.
+    function draftFits(input, draft) {
+        if (draft.type !== input.type) return false;
+        if (input.type !== 'choice') return true;
+        return draft.value === '' ? !input.required : (input.options || []).includes(draft.value);
+    }
 
     function text(parent, tag, value, className) {
         const node = parent.ownerDocument.createElement(tag);
@@ -17,17 +45,21 @@
         return node;
     }
 
-    function createDispatchController({ document, getProfiles, getClientEntry, onDispatched, isVisible }) {
+    function createDispatchController({ document, getProfiles, getClientEntry, onDispatched, onUncertain, isVisible }) {
         const $ = (id) => document.getElementById(id);
         // Uncertain dispatches are keyed per immutable target+body; a resolved B never clears A.
-        const state = { generation: 0, listController: null, fileController: null, repoController: null, submitBusy: false, submitSeq: 0, uncertain: new Map(), workflows: [], workflowsTruncated: false, target: null, schemaReady: false };
-        const Schema = globalThis.CimWorkflowSchema || null;
+        // Drafts map profile -> repository and workflow -> input name, in memory only.
+        const state = {
+            generation: 0, listController: null, fileController: null, repoController: null, submitController: null, interrupted: false,
+            submitBusy: false, submitSeq: 0, uncertain: new Map(), workflows: [], workflowsTruncated: false, target: null, schemaReady: false,
+            message: null, result: null, shownResult: '', invalid: new Set(), drafts: new Map(),
+        };
 
         function profiles() { try { return getProfiles() || []; } catch { return []; } }
 
         function visible() { try { const check = isVisible; return typeof check === 'function' ? check() !== false : true; } catch { return true; } }
 
-        function dialogOpen() { try { return Boolean($('dispatch-dialog')?.open); } catch { return false; } }
+        function dialogOpen() { try { return Boolean($(ID.dialog)?.open); } catch { return false; } }
 
         const fittedTextareas = new WeakMap();
 
@@ -54,7 +86,7 @@
         }
 
         function fitTextareas() {
-            const box = $('dispatch-inputs');
+            const box = $(ID.inputs);
             if (!box || typeof box.querySelectorAll !== 'function') return;
             for (const field of box.querySelectorAll('textarea')) fitTextarea(field);
         }
@@ -68,28 +100,59 @@
             return true;
         }
 
-        function setStatus(message, kind) {
-            const target = $('dispatch-status');
-            if (!target) return;
-            target.textContent = message || '';
-            target.className = `dispatch-status ${kind || ''}`;
-            target.hidden = !message;
+        function appendLink(box, { label, href }) {
+            const safe = Rules.safeGitHubUrl(href);
+            if (!safe) { text(box, 'span', label, 'dispatch-result-text'); return; }
+            const link = document.createElement('a');
+            link.href = safe;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = label;
+            box.append(link);
         }
 
-        function setResultLink(label, href) {
+        function acknowledge(keys) {
+            for (const key of keys) state.uncertain.delete(key);
+            state.message = null;
+            state.result = null;
+            renderStatus();
+            // Acknowledging is an explicit gesture, so missing inputs reload (GET only, never POST).
+            if (!state.schemaReady && dialogOpen() && visible()) void loadSchema();
+        }
+
+        // The only writer of the status strip and of Start's disabled state.
+        function renderStatus() {
+            const matches = matchingUncertain(currentSelection());
+            const uncertain = matches.length > 0;
+            const message = state.message || (uncertain ? { text: UNCERTAIN_STATUS, kind: 'error' } : null);
+            const status = $('dispatch-status');
+            if (status) {
+                status.textContent = message?.text || '';
+                status.className = `dispatch-status ${message?.kind || ''}`;
+                status.hidden = !message;
+            }
+            const link = uncertain ? { label: VERIFY_LINK, href: matches[0][1].workflowUrl } : state.result;
+            const keys = matches.map(([key]) => key);
+            const shown = JSON.stringify([link, keys]);
             const box = $('dispatch-result');
-            if (!box) return;
-            box.replaceChildren();
-            if (!label) return;
-            const safe = Rules.safeGitHubUrl(href);
-            if (safe) {
-                const link = document.createElement('a');
-                link.href = safe;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = label;
-                box.append(link);
-            } else text(box, 'span', label, 'dispatch-result-text');
+            // Rebuilding unchanged content would drop its focus and announce it again.
+            if (box && shown !== state.shownResult) {
+                state.shownResult = shown;
+                box.replaceChildren();
+                if (link) appendLink(box, link);
+                if (uncertain) {
+                    const button = text(box, 'button', UNCERTAIN_ACK, 'button quiet');
+                    button.type = 'button';
+                    button.addEventListener('click', () => acknowledge(keys));
+                }
+            }
+            const start = $(ID.start);
+            if (start) start.disabled = state.submitBusy || !state.schemaReady || uncertain;
+        }
+
+        function say(message, kind = 'error') {
+            state.message = message ? { text: message, kind } : null;
+            renderStatus();
         }
 
         function abortReads() {
@@ -99,98 +162,47 @@
             }
         }
 
+        function renderNote(message) {
+            const note = $(ID.note);
+            if (!note) return;
+            // A truncated workflow listing stays visible across schema reloads.
+            const truncated = state.workflowsTruncated && state.workflows.length;
+            const suffix = truncated ? ` Showing the first ${state.workflows.length} workflows; the repository list is truncated.` : '';
+            note.textContent = `${message || ''}${suffix}`;
+            note.hidden = !note.textContent;
+        }
+
         function invalidateSchema(message) {
             try { state.fileController?.abort(); } catch { /* Stale schema reads never restore. */ }
             state.fileController = null;
             // Readiness clears with the form: submission needs a freshly loaded schema.
             state.schemaReady = false;
             state.target = null;
-            const box = $('dispatch-inputs');
-            if (box) box.replaceChildren();
-            const meta = $('dispatch-schema-note');
-            // A truncated workflow listing stays visible across schema reloads.
-            const truncatedNote = state.workflowsTruncated && state.workflows.length ? ` Showing the first ${state.workflows.length} workflows; the repository list is truncated.` : '';
-            if (meta) { meta.textContent = `${message || ''}${truncatedNote}`; meta.hidden = !meta.textContent; }
-            const start = $('dispatch-start');
-            if (start) start.disabled = true;
+            state.invalid.clear();
+            $(ID.inputs)?.replaceChildren();
+            renderNote(message);
+            renderStatus();
         }
 
         function setControlsEnabled(enabled) {
-            for (const id of ['dispatch-profile', 'dispatch-repo', 'dispatch-workflow', 'dispatch-ref', 'dispatch-load', 'dispatch-start']) {
+            for (const id of [ID.profile, ID.repo, ID.workflow, ID.ref, ID.load]) {
                 const node = $(id);
                 if (node) node.disabled = !enabled;
             }
         }
 
-        function gateKeyFor(selection, inputs) {
-            return `${selection.profileId}|${selection.repo}|${selection.workflowId}|${selection.ref}|${JSON.stringify(inputs ?? null)}`;
-        }
-
-        function targetPrefixOf(record) {
-            return `${record.profileId}|${record.repo}|${record.workflowId}|${record.ref}`;
-        }
-
-        function selectionPrefix(selection) {
-            return `${selection.profileId}|${selection.repo}|${selection.workflowId}|${selection.ref}`;
-        }
-
         function matchingUncertain(selection) {
-            const prefix = selectionPrefix(selection);
-            const matches = [];
-            for (const [key, record] of state.uncertain) {
-                if (targetPrefixOf(record) === prefix) matches.push([key, record]);
-            }
-            return matches;
-        }
-
-        function renderAcknowledge(matches) {
-            const box = $('dispatch-result');
-            if (!box) return;
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'button quiet';
-            button.textContent = UNCERTAIN_ACK;
-            button.addEventListener('click', () => {
-                for (const [key] of matches) state.uncertain.delete(key);
-                setStatus('', '');
-                setResultLink('', '');
-                button.remove();
-                if (state.schemaReady && dialogOpen() && visible()) {
-                    const start = $('dispatch-start');
-                    if (start) start.disabled = false;
-                } else if (dialogOpen() && visible()) {
-                    // Acknowledgement is an explicit user gesture: reload the
-                    // current target inputs (GET only, never POST) when hidden
-                    // time cleared schema readiness.
-                    void loadSchema();
-                }
-            });
-            box.append(button);
-            const start = $('dispatch-start');
-            if (start) start.disabled = true;
-        }
-
-        // Reopening an uncertain target restores its warning, workflow link, and ack.
-        function restoreUncertainBanner(selection) {
-            const matches = matchingUncertain(selection);
-            if (!matches.length) return false;
-            const [, record] = matches[0];
-            const box = $('dispatch-result');
-            const already = [...(box?.querySelectorAll?.('button') || [])].some((node) => node.textContent === UNCERTAIN_ACK);
-            setStatus('Request may have been accepted; check GitHub before retrying.', 'error');
-            if (!box?.textContent?.includes('Open workflow on GitHub')) setResultLink('Open workflow on GitHub to verify ↗', record.workflowUrl);
-            if (!already) renderAcknowledge(matches);
-            else { const start = $('dispatch-start'); if (start) start.disabled = true; }
-            return true;
+            return [...state.uncertain].filter(([, record]) => sameTarget(record, selection));
         }
 
         function currentSelection() {
-            return { profileId: $('dispatch-profile')?.value || '', repo: $('dispatch-repo')?.value || '', workflowId: $('dispatch-workflow')?.value || '', ref: $('dispatch-ref')?.value.trim() || '' };
+            const value = (id) => $(id)?.value || '';
+            return { profileId: value(ID.profile), repo: value(ID.repo), workflowId: value(ID.workflow), ref: value(ID.ref).trim() };
         }
 
         function syncRepoOptions() {
             const list = profiles();
-            const profileSelect = $('dispatch-profile');
+            const profileSelect = $(ID.profile);
             const priorProfile = profileSelect?.value || '';
             if (profileSelect) {
                 profileSelect.replaceChildren();
@@ -204,7 +216,7 @@
                 profileSelect.disabled = !list.length;
             }
             const active = list.find((item) => item.id === (profileSelect?.value || '')) || list[0];
-            const repoSelect = $('dispatch-repo');
+            const repoSelect = $(ID.repo);
             const priorRepo = repoSelect?.value || '';
             if (repoSelect) {
                 repoSelect.replaceChildren();
@@ -223,20 +235,19 @@
             if (!dialogOpen() || !visible()) return;
             const selection = currentSelection();
             const profile = profiles().find((item) => item.id === selection.profileId);
-            if (!profile) { setStatus('Add a connection profile with a token to start a workflow.', 'error'); invalidateSchema(''); return; }
+            if (!profile) { say('Add a connection profile with a token to start a workflow.'); invalidateSchema(''); return; }
             abortReads();
             invalidateSchema('');
             state.workflows = [];
             state.workflowsTruncated = false;
             const generation = ++state.generation;
-            setStatus('', '');
-            // Preserve an uncertain target's warning/link/ack across reloads.
-            if (!restoreUncertainBanner(selection)) setResultLink('', '');
-            const workflowSelect = $('dispatch-workflow');
+            state.result = null;
+            say('');
+            const workflowSelect = $(ID.workflow);
             if (workflowSelect) { workflowSelect.replaceChildren(new Option('Loading workflows…', '')); workflowSelect.disabled = true; }
             const entry = getClientEntry(selection.profileId);
-            if (!entry || !entry.token) { setStatus('This profile lost its token. Reopen after saving a token.', 'error'); return; }
-            if (!profile.repos.includes(selection.repo) && selection.repo) { setStatus('This repository is no longer in the selected profile.', 'error'); return; }
+            if (!entry || !entry.token) { say('This profile lost its token. Reopen after saving a token.'); return; }
+            if (!profile.repos.includes(selection.repo) && selection.repo) { say(REPO_GONE); return; }
             const captured = { profileId: selection.profileId, token: entry.token, repo: selection.repo || profile.repos[0] || '' };
             // Default branch + workflow listing use the owning profile client gates.
             const repoController = new AbortController();
@@ -251,18 +262,20 @@
                 } catch (error) {
                     if (!readAlive(generation, entry, captured)) return;
                     // Contents/write failures must not suspend run monitoring; show form-only error.
-                    if (error?.kind !== 'cancelled') setStatus(`Could not read ${captured.repo}: ${error.message || 'request failed.'}`, 'error');
+                    if (error?.kind !== 'cancelled') say(`Could not read ${captured.repo}: ${error.message || 'request failed.'}`);
+                } finally {
+                    if (state.repoController === repoController) state.repoController = null;
                 }
             }
             if (!readAlive(generation, entry, captured)) return;
-            const refInput = $('dispatch-ref');
+            const refInput = $(ID.ref);
             if (refInput && !refInput.value.trim() && defaultBranch) refInput.value = defaultBranch;
             if (refInput) refInput.placeholder = defaultBranch || 'main';
             await loadWorkflows(captured, entry, generation);
         }
 
         async function loadWorkflows(captured, entry, generation) {
-            const workflowSelect = $('dispatch-workflow');
+            const workflowSelect = $(ID.workflow);
             const [owner, name] = String(captured.repo || '').split('/');
             if (!owner || !name) {
                 if (workflowSelect) { workflowSelect.replaceChildren(new Option('Select a repository first', '')); workflowSelect.disabled = true; }
@@ -292,7 +305,7 @@
             } catch (error) {
                 if (!readAlive(generation, entry, captured)) return;
                 if (error?.kind === 'cancelled') return;
-                setStatus(`Could not list workflows: ${error.message || 'request failed.'}`, 'error');
+                say(`Could not list workflows: ${error.message || 'request failed.'}`);
                 if (workflowSelect) { workflowSelect.replaceChildren(new Option('Workflows unavailable', '')); workflowSelect.disabled = true; }
                 return;
             } finally {
@@ -305,7 +318,7 @@
         }
 
         function renderWorkflowOptions(captured) {
-            const workflowSelect = $('dispatch-workflow');
+            const workflowSelect = $(ID.workflow);
             if (!workflowSelect) return;
             const prior = workflowSelect.value || '';
             workflowSelect.replaceChildren();
@@ -317,16 +330,16 @@
             }
             for (const item of state.workflows) {
                 const id = String(item.id ?? '');
-                const label = `${item.name || item.path || `Workflow ${id}`}${item.state && item.state !== 'active' ? ` · ${item.state} (cannot start)` : ''}`;
+                const label = `${item.name || item.path || `Workflow ${id}`}${item.state && item.state !== ACTIVE ? ` · ${item.state} (cannot start)` : ''}`;
                 const option = new Option(label, id);
                 option.dataset.path = typeof item.path === 'string' ? item.path : '';
-                option.dataset.state = typeof item.state === 'string' ? item.state : 'active';
+                option.dataset.state = typeof item.state === 'string' ? item.state : ACTIVE;
                 workflowSelect.append(option);
             }
             workflowSelect.disabled = false;
             if ([...workflowSelect.options].some((option) => option.value === prior)) workflowSelect.value = prior;
             const chosen = workflowSelect.selectedOptions[0];
-            if (chosen && chosen.dataset.state && chosen.dataset.state !== 'active') invalidateSchema('This workflow is disabled and cannot be started.');
+            if (chosen && chosen.dataset.state && chosen.dataset.state !== ACTIVE) invalidateSchema(WORKFLOW_DISABLED);
             else void loadSchema();
         }
 
@@ -335,49 +348,46 @@
             const selection = currentSelection();
             const profile = profiles().find((item) => item.id === selection.profileId);
             const entry = selection.profileId ? getClientEntry(selection.profileId) : null;
-            const workflowOption = $('dispatch-workflow')?.selectedOptions[0];
+            const workflowOption = $(ID.workflow)?.selectedOptions[0];
             const workflowPath = workflowOption?.dataset.path || '';
-            const workflowState = workflowOption?.dataset.state || 'active';
+            const workflowState = workflowOption?.dataset.state || ACTIVE;
+            // The previous target's status must not outlive its form.
+            state.message = null;
             invalidateSchema('');
             if (!profile || !entry || !entry.token || !selection.repo || !selection.workflowId || !selection.ref) {
                 invalidateSchema(!selection.ref ? 'Enter a branch or tag ref, then load inputs.' : '');
                 return;
             }
             // A removed repo stays non-dispatchable even when the client object is shared.
-            if (!profile.repos.includes(selection.repo)) { invalidateSchema('This repository is no longer in the selected profile.'); return; }
-            if (workflowState !== 'active') { invalidateSchema('This workflow is disabled and cannot be started.'); return; }
+            if (!profile.repos.includes(selection.repo)) { invalidateSchema(REPO_GONE); return; }
+            if (workflowState !== ACTIVE) { invalidateSchema(WORKFLOW_DISABLED); return; }
             if (workflowPath && !Rules.isWorkflowPath(workflowPath)) { invalidateSchema('This workflow file path is unsupported.'); return; }
             const generation = ++state.generation;
             try { state.fileController?.abort(); } catch { /* Replace outstanding reads. */ }
             const fileController = new AbortController();
             state.fileController = fileController;
-            setStatus('Loading workflow inputs…', '');
-            const captured = { profileId: selection.profileId, token: entry.token, repo: selection.repo, workflowId: selection.workflowId, workflowPath, ref: selection.ref };
+            say('Loading workflow inputs…', '');
+            const captured = { ...selection, token: entry.token, workflowPath };
             const [owner, name] = captured.repo.split('/');
             try {
                 const file = await entry.client.getWorkflowFile(owner, name, captured.workflowPath || captured.workflowId, captured.ref, { signal: fileController.signal });
                 if (!readAlive(generation, entry, captured)) return;
-                if (!Schema) throw new Error('Workflow parser is unavailable.');
                 const parsed = Schema.parseWorkflowYaml(file.text);
-                if (!readAlive(generation, entry, captured)) return;
                 // Stale YAML must never restore another workflow/ref/account form.
-                const now = currentSelection();
-                if (now.profileId !== captured.profileId || now.repo !== captured.repo || now.workflowId !== captured.workflowId || now.ref !== captured.ref) return;
-                if (!parsed.dispatchable) { invalidateSchema(parsed.reason); setStatus(parsed.reason, 'error'); return; }
+                if (!sameTarget(captured, currentSelection())) return;
+                if (!parsed.dispatchable) { invalidateSchema(parsed.reason); say(parsed.reason); return; }
                 renderInputs(parsed.inputs, captured);
-                // A revisited uncertain target keeps its gate until acknowledged.
-                if (!restoreUncertainBanner(now)) {
-                    setStatus(parsed.inputs.length ? `Loaded ${parsed.inputs.length} input${parsed.inputs.length === 1 ? '' : 's'} from ${captured.ref}.` : `This workflow takes no inputs on ${captured.ref}. Review and start.`, 'success');
-                    const start = $('dispatch-start');
-                    if (start) start.disabled = false;
-                }
+                const count = parsed.inputs.length;
+                // A revisited uncertain target shows its warning instead.
+                if (matchingUncertain(captured).length) say('');
+                else if (count) say(`Loaded ${count} input${count === 1 ? '' : 's'} from ${captured.ref}.`, 'success');
+                else say(`This workflow takes no inputs on ${captured.ref}. Review and start.`, 'success');
             } catch (error) {
                 if (!readAlive(generation, entry, captured)) return;
                 if (error?.kind === 'cancelled') return;
-                const now = currentSelection();
-                if (now.profileId !== captured.profileId || now.repo !== captured.repo || now.workflowId !== captured.workflowId || now.ref !== captured.ref) return;
+                if (!sameTarget(captured, currentSelection())) return;
                 invalidateSchema('');
-                setStatus(error.message || 'Could not load workflow inputs.', 'error');
+                say(error.message || 'Could not load workflow inputs.');
             } finally {
                 if (state.fileController === fileController) state.fileController = null;
             }
@@ -387,14 +397,14 @@
             captured.inputsSchema = inputs;
             state.target = captured;
             state.schemaReady = true;
-            const box = $('dispatch-inputs');
+            state.invalid.clear();
+            const box = $(ID.inputs);
             if (!box) return;
             box.replaceChildren();
-            const note = $('dispatch-schema-note');
             // Provider payload limit applies at submit; fields never truncate input.
-            const truncatedNote = state.workflowsTruncated && state.workflows.length ? ` Showing the first ${state.workflows.length} workflows; the repository list is truncated.` : '';
-            if (note) { note.textContent = `Inputs reflect ${captured.workflowPath || captured.workflowId} at ref ${captured.ref}.${truncatedNote}`; note.hidden = false; }
-            for (const input of inputs) {
+            renderNote(`Inputs reflect ${captured.workflowPath || captured.workflowId} at ref ${captured.ref}.`);
+            const draft = state.drafts.get(captured.profileId)?.get(draftKey(captured));
+            for (const [index, input] of inputs.entries()) {
                 const wrap = document.createElement('label');
                 wrap.className = 'dispatch-field';
                 wrap.dataset.input = input.name;
@@ -445,6 +455,13 @@
                 error.className = 'dispatch-error';
                 error.hidden = true;
                 error.dataset.errorFor = input.name;
+                error.id = `dispatch-error-${index}`;
+                const saved = draft?.get(input.name);
+                if (saved && draftFits(input, saved)) {
+                    const field = wrap.querySelector('[name]');
+                    if (input.type === 'boolean') field.checked = saved.value;
+                    else field.value = saved.value;
+                }
                 wrap.append(error);
                 box.append(wrap);
             }
@@ -452,7 +469,7 @@
         }
 
         function readFormValues() {
-            const box = $('dispatch-inputs');
+            const box = $(ID.inputs);
             const values = Object.create(null);
             if (!box) return values;
             for (const wrap of box.querySelectorAll('[data-input]')) {
@@ -465,162 +482,214 @@
             return values;
         }
 
-        function showFieldErrors(errors) {
-            const box = $('dispatch-inputs');
-            if (!box) return;
-            for (const error of box.querySelectorAll('[data-error-for]')) {
-                const message = Object.prototype.hasOwnProperty.call(errors, error.dataset.errorFor) ? errors[error.dataset.errorFor] : '';
+        function draftKey(target) {
+            return `${target.repo}|${target.workflowId}`;
+        }
+
+        function rememberEdit(field) {
+            const target = state.target;
+            const input = target?.inputsSchema.find((item) => item.name === field?.name);
+            if (!input) return;
+            if (!state.drafts.has(target.profileId)) state.drafts.set(target.profileId, new Map());
+            const drafts = state.drafts.get(target.profileId);
+            if (!drafts.has(draftKey(target))) drafts.set(draftKey(target), new Map());
+            drafts.get(draftKey(target)).set(input.name, { type: input.type, value: field.type === 'checkbox' ? field.checked : field.value });
+        }
+
+        function markField(wrap, message) {
+            const field = wrap.querySelector('[name]');
+            const error = wrap.querySelector('[data-error-for]');
+            if (error) {
                 error.textContent = message;
                 error.hidden = !message;
             }
+            if (!field) return;
+            if (message) {
+                field.setAttribute('aria-invalid', 'true');
+                if (error) field.setAttribute('aria-describedby', error.id);
+            } else {
+                field.removeAttribute?.('aria-invalid');
+                field.removeAttribute?.('aria-describedby');
+            }
+        }
+
+        function showFieldErrors(errors) {
+            state.invalid = new Set(Object.keys(errors));
+            let first = null;
+            for (const wrap of $(ID.inputs)?.querySelectorAll('[data-input]') || []) {
+                const message = own(errors, wrap.dataset.input);
+                markField(wrap, message);
+                if (message) first ||= wrap;
+            }
+            first?.querySelector('[name]')?.focus({ preventScroll: true });
+            first?.scrollIntoView?.({ block: 'nearest' });
+        }
+
+        // Editing only ever clears errors; new ones wait for the next Start.
+        function recheckField(name) {
+            if (!state.invalid.has(name)) return;
+            const { errors } = Schema.validateDispatchValues(state.target.inputsSchema, readFormValues());
+            const message = own(errors, name);
+            const wrap = [...$(ID.inputs).querySelectorAll('[data-input]')].find((node) => node.dataset.input === name);
+            if (wrap) markField(wrap, message);
+            if (!message) state.invalid.delete(name);
+            if (!state.invalid.size && state.message?.text === FIX_INPUTS) say('');
+        }
+
+        function inputEdited(event) {
+            fitTextarea(event?.target);
+            rememberEdit(event?.target);
+            recheckField(event?.target?.name);
         }
 
         async function submit(event) {
             event?.preventDefault();
             // One active submission owns busy/controls/result; concurrent submits wait.
             if (state.submitBusy) return;
-            if (!dialogOpen() || !visible()) { setStatus('Reopen the dialog while the dashboard is visible to start.', 'error'); return; }
+            if (!dialogOpen() || !visible()) { say('Reopen the dialog while the dashboard is visible to start.'); return; }
             const selection = currentSelection();
             const profile = profiles().find((item) => item.id === selection.profileId);
             const entry = selection.profileId ? getClientEntry(selection.profileId) : null;
-            if (!profile || !entry || !entry.token) { setStatus('Select a connection profile with a token first.', 'error'); return; }
-            const workflowOption = $('dispatch-workflow')?.selectedOptions[0];
+            if (!profile || !entry || !entry.token) { say('Select a connection profile with a token first.'); return; }
+            const workflowOption = $(ID.workflow)?.selectedOptions[0];
             const workflowName = workflowOption ? workflowOption.textContent : selection.workflowId;
             const workflowPath = workflowOption?.dataset.path || selection.workflowId;
-            const workflowState = workflowOption?.dataset.state || 'active';
-            if (!selection.repo || !selection.workflowId || !selection.ref) { setStatus('Choose a repository, workflow, and ref before starting.', 'error'); return; }
+            const workflowState = workflowOption?.dataset.state || ACTIVE;
+            if (!selection.repo || !selection.workflowId || !selection.ref) { say('Choose a repository, workflow, and ref before starting.'); return; }
             // Stale DOM never dispatches: repo must belong to the profile, workflow active,
             // ref must match the loaded schema target.
-            if (!profile.repos.includes(selection.repo)) { setStatus('This repository is no longer in the selected profile.', 'error'); return; }
-            if (workflowState !== 'active') { setStatus('This workflow is disabled and cannot be started.', 'error'); return; }
-            if (!state.schemaReady || !state.target || state.target.profileId !== selection.profileId || state.target.repo !== selection.repo || state.target.workflowId !== selection.workflowId || state.target.ref !== selection.ref) { setStatus('Load inputs for this workflow and ref first.', 'error'); return; }
-            // Repeat identical uncertain dispatches stay gated until explicit acknowledgement.
-            const values = readFormValues();
-            if (!Schema) { setStatus('Workflow parser is unavailable.', 'error'); return; }
-            const effective = Array.isArray(state.target.inputsSchema) ? state.target.inputsSchema : [];
-            const checked = Schema.validateDispatchValues(effective, values);
+            if (!profile.repos.includes(selection.repo)) { say(REPO_GONE); return; }
+            if (workflowState !== ACTIVE) { say(WORKFLOW_DISABLED); return; }
+            if (!state.schemaReady || !sameTarget(state.target, selection)) { say('Load inputs for this workflow and ref first.'); return; }
+            const checked = Schema.validateDispatchValues(state.target.inputsSchema, readFormValues());
             showFieldErrors(checked.errors);
-            if (!checked.ok) { setStatus('Fix the highlighted inputs before starting.', 'error'); return; }
+            if (!checked.ok) { say(FIX_INPUTS); return; }
             if (Schema.isPayloadTooLarge(selection.ref, checked.inputs)) {
-                setStatus(`Workflow inputs exceed the ${Rules.MAX_PAYLOAD_CHARS} character payload limit.`, 'error');
+                say(`Workflow inputs exceed the ${Rules.MAX_PAYLOAD_CHARS} character payload limit.`);
                 return;
             }
-            const gateKey = gateKeyFor(selection, checked.inputs);
-            if (state.uncertain.has(gateKey)) { setStatus('This exact request is uncertain. Check GitHub, then acknowledge to allow another request.', 'error'); return; }
-            // Snapshot immutable target+PAT; recheck ownership before and after sending.
-            const captured = { profileId: profile.id, token: entry.token, repo: selection.repo, workflowId: selection.workflowId, workflowPath, ref: selection.ref, inputs: checked.inputs, workflowName };
+            // Repeat identical uncertain dispatches stay gated until explicit acknowledgement.
+            const gateKey = `${targetKey(selection)}|${JSON.stringify(checked.inputs)}`;
+            if (state.uncertain.has(gateKey)) { say('This exact request is uncertain. Check GitHub, then acknowledge to allow another request.'); return; }
+            // Snapshot immutable target+PAT; ownership is rechecked after sending.
+            const captured = { ...selection, token: entry.token, workflowPath, inputs: checked.inputs, workflowName };
             const owned = () => {
                 try { return getClientEntry(captured.profileId) === entry && entry.token === captured.token; } catch { return false; }
             };
-            const stillCurrent = () => {
-                const now = currentSelection();
-                return now.profileId === captured.profileId && now.repo === captured.repo && now.workflowId === captured.workflowId && now.ref === captured.ref;
-            };
-            if (!owned() || !stillCurrent()) { setStatus('The selected profile changed. Reload before starting.', 'error'); return; }
+            const stillCurrent = () => sameTarget(captured, currentSelection());
             const seq = ++state.submitSeq;
-            const genAtSubmit = state.generation;
             const isOwner = () => state.submitSeq === seq;
             state.submitBusy = true;
+            state.result = null;
             setControlsEnabled(false);
-            setStatus('Starting workflow…', '');
-            if (stillCurrent()) setResultLink('', '');
+            say('Starting workflow…', '');
             const [owner, name] = captured.repo.split('/');
             try {
                 const outcome = await entry.client.dispatchWorkflow(owner, name, captured.workflowId, { ref: captured.ref, inputs: captured.inputs, signal: submitSignal() });
                 if (!isOwner()) return;
+                state.drafts.get(captured.profileId)?.delete(draftKey(captured));
                 if (!stillCurrent()) return;
-                if (!owned() || !dialogOpen()) { setStatus('The selected profile changed during the request. Check GitHub for this workflow.', 'error'); return; }
+                if (!owned() || !dialogOpen()) { say('The selected profile changed during the request. Check GitHub for this workflow.'); return; }
                 // Only this exact target+body resolves; other uncertain targets stay gated.
                 state.uncertain.delete(gateKey);
-                if (!stillCurrent()) return;
-                setStatus(`Workflow requested. Monitoring run ${outcome.runId}.`, 'success');
-                setResultLink(`Open run ${outcome.runId} on GitHub ↗`, outcome.htmlUrl);
-                try { await onDispatched?.({ profileId: captured.profileId, repo: captured.repo, runId: outcome.runId, token: captured.token, htmlUrl: outcome.htmlUrl }); } catch { /* Pinning never blocks the result link. */ }
+                state.result = { label: `Open run ${outcome.runId} on GitHub ↗`, href: outcome.htmlUrl };
+                say(`Workflow requested. Monitoring run ${outcome.runId}.`, 'success');
+                const { profileId, repo, token } = captured;
+                try { await onDispatched?.({ profileId, repo, runId: outcome.runId, token, htmlUrl: outcome.htmlUrl }); } catch { /* Pinning never blocks the result link. */ }
             } catch (error) {
                 if (!isOwner()) return;
-                if (!owned()) { if (stillCurrent() || dialogOpen()) setStatus('The selected profile changed. Check GitHub before retrying.', 'error'); return; }
+                if (!owned()) { if (stillCurrent() || dialogOpen()) say('The selected profile changed. Check GitHub before retrying.'); return; }
                 if (error?.ambiguous) {
-                    const repoUrl = `https://github.com/${captured.repo}/actions/workflows/${encodeURIComponent(String(captured.workflowPath || captured.workflowId).split('/').pop())}`;
-                    // Owned uncertainty survives close/reopen even when the form moved.
-                    state.uncertain.set(gateKey, { profileId: captured.profileId, token: captured.token, repo: captured.repo, workflowId: captured.workflowId, ref: captured.ref, inputs: captured.inputs, workflowUrl: repoUrl });
-                    if (!stillCurrent() || !dialogOpen()) return;
                     // Ambiguous dispatch has no known run ID: link the workflow page, never newest row.
-                    setStatus('Request may have been accepted; check GitHub before retrying.', 'error');
-                    setResultLink('Open workflow on GitHub to verify ↗', repoUrl);
-                    renderAcknowledge([[gateKey, state.uncertain.get(gateKey)]]);
-                } else if (error?.kind !== 'cancelled') {
-                    if (!stillCurrent()) return;
-                    setStatus(error.message || 'Could not start the workflow.', 'error');
-                } else {
-                    if (!stillCurrent()) return;
+                    const file = encodeURIComponent(String(captured.workflowPath).split('/').pop());
+                    const workflowUrl = `https://github.com/${captured.repo}/actions/workflows/${file}`;
+                    const { profileId, repo, workflowId, ref } = captured;
+                    // Owned uncertainty survives close/reopen even when the form moved.
+                    state.uncertain.set(gateKey, { profileId, repo, workflowId, ref, workflowUrl });
+                    if (!dialogOpen()) {
+                        try { onUncertain?.({ profileId, repo, workflowName, ref, workflowUrl }); } catch { /* The gate stands without the notice. */ }
+                    } else if (stillCurrent()) say('');
+                } else if (stillCurrent()) {
                     // Queued POST cancelled before send leaves no request and no gate.
-                    setStatus('Start was cancelled before GitHub received it. Review and try again.', 'error');
+                    const cancelled = error?.kind === 'cancelled';
+                    say(cancelled ? 'Start was cancelled before GitHub received it. Review and try again.' : error.message || 'Could not start the workflow.');
                 }
             } finally {
                 // A stale operation never enables or clobbers a newer submission.
                 if (isOwner()) {
                     state.submitBusy = false;
-                    if (dialogOpen() && genAtSubmit === state.generation) {
-                        setControlsEnabled(true);
-                        const start = $('dispatch-start');
-                        if (start) start.disabled = !state.schemaReady || matchingUncertain(currentSelection()).length > 0;
-                    } else if (dialogOpen()) {
-                        const start = $('dispatch-start');
-                        if (start) start.disabled = !state.schemaReady || matchingUncertain(currentSelection()).length > 0;
-                    }
+                    if (dialogOpen()) setControlsEnabled(true);
+                    renderStatus();
+                    // Disabling the pressed button drops focus to the page.
+                    if (dialogOpen() && document.activeElement && document.activeElement === document.body) $(ID.start)?.focus({ preventScroll: true });
                 }
             }
         }
 
-        let submitController = null;
         function submitSignal() {
-            try { submitController?.abort(); } catch { /* Replace prior submit. */ }
-            submitController = new AbortController();
-            return submitController.signal;
+            try { state.submitController?.abort(); } catch { /* Replace prior submit. */ }
+            state.submitController = new AbortController();
+            return state.submitController.signal;
         }
 
-
+        function abortSubmit() {
+            // Closing or hiding never declares the workflow stopped: a sent POST stays uncertain.
+            try { state.submitController?.abort(); } catch { /* The POST's own catch records it. */ }
+        }
 
         function open() {
-            const dialog = $('dispatch-dialog');
+            const dialog = $(ID.dialog);
             if (!dialog) return;
             syncRepoOptions();
             // Never carry a stale ref from another account/repo into a new target.
             const now = currentSelection();
-            const refInput = $('dispatch-ref');
+            const refInput = $(ID.ref);
             if (refInput && (!state.target || state.target.profileId !== now.profileId || state.target.repo !== now.repo)) refInput.value = '';
-            if (!dialog.open) { dialog.showModal(); const first = $('dispatch-profile'); first?.focus({ preventScroll: true }); }
+            if (!dialog.open) { dialog.showModal(); const first = $(ID.profile); first?.focus({ preventScroll: true }); }
             if (!dialogOpen() || !visible()) return;
             // Reopening restores controls an aborted submission may have disabled.
             setControlsEnabled(true);
             void loadReposAndWorkflows();
         }
 
-        // Dialog-close and hide share one path: invalidate reads+readiness, keep
-        // owned uncertainty, and never settle another operation's busy flag.
+        // Closing invalidates reads and the form, keeps owned uncertainty and drafts, and never settles another operation's busy flag.
         function noteClosed() {
             abortReads();
-            try { submitController?.abort(); } catch { /* Closing never declares the workflow stopped. */ }
+            abortSubmit();
             state.generation++;
-            state.schemaReady = false;
-            state.target = null;
+            state.interrupted = false;
             invalidateSchema('');
         }
 
         function close() {
             noteClosed();
-            const dialog = $('dispatch-dialog');
+            const dialog = $(ID.dialog);
             if (dialog?.open) dialog.close();
             $('new-run')?.focus({ preventScroll: true });
         }
 
+        // A loaded form stays usable after hiding; only requests in flight are dropped.
         function handleHidden() {
-            // Reads abort on hide without launching replacements; a sent POST abort
-            // stays uncertain via its owned catch. Generation invalidates continuations.
+            const loading = Boolean(state.repoController || state.listController || state.fileController);
             abortReads();
-            try { submitController?.abort(); } catch { /* Uncertain POSTs gate until acknowledged. */ }
+            abortSubmit();
             state.generation++;
-            state.schemaReady = false;
+            if (!loading) return;
+            state.interrupted = true;
+            say('');
+        }
+
+        function handleVisible() {
+            if (!state.interrupted || !dialogOpen() || !visible()) return;
+            state.interrupted = false;
+            if (state.schemaReady) return;
+            if (state.workflows.length) void loadSchema();
+            else void loadReposAndWorkflows();
+        }
+
+        // For removed profiles only: a changed token keeps its drafts.
+        function forgetDrafts(profileId) {
+            state.drafts.delete(profileId);
         }
 
         function handleProfileChange(profileId) {
@@ -632,38 +701,47 @@
             const selection = currentSelection();
             if (selection.profileId !== profileId && state.target?.profileId !== profileId) return;
             abortReads();
-            try { submitController?.abort(); } catch { /* Credential-owned POSTs resolve separately. */ }
+            abortSubmit();
             state.generation++;
             state.submitSeq++;
             state.submitBusy = false;
+            state.result = null;
+            state.message = null;
             invalidateSchema('');
-            setResultLink('', '');
-            setStatus('This profile changed. Reselect it to start a workflow.', 'error');
             syncRepoOptions();
-            // A removed profile/repo never dispatches through stale selectors, and
-            // controls aborted mid-POST stay usable; Start waits for fresh inputs.
+            // A removed profile/repo never dispatches through stale selectors, and controls disabled mid-POST stay usable.
             setControlsEnabled(true);
-            const start = $('dispatch-start');
-            if (start) start.disabled = true;
+            say('This profile changed. Reselect it to start a workflow.');
         }
 
         // Target changes invalidate old fields/schema and abort outstanding reads.
         // Ref invalidates on every keystroke without network traffic per keystroke.
-        const refChanged = () => { state.generation++; invalidateSchema('Ref changed. Load inputs for this ref.'); };
-        document.getElementById('dispatch-profile')?.addEventListener('change', () => { syncRepoOptions(); const ref = $('dispatch-ref'); if (ref) ref.value = ''; void loadReposAndWorkflows(); });
-        document.getElementById('dispatch-repo')?.addEventListener('change', () => { const ref = $('dispatch-ref'); if (ref) ref.value = ''; void loadReposAndWorkflows(); });
-        document.getElementById('dispatch-workflow')?.addEventListener('change', () => { void loadSchema(); });
-        document.getElementById('dispatch-load')?.addEventListener('click', () => { void loadSchema(); });
-        document.getElementById('dispatch-ref')?.addEventListener('input', refChanged);
-        document.getElementById('dispatch-ref')?.addEventListener('change', refChanged);
-        // One delegated listener keeps growth local: no per-keystroke reads or network.
-        document.getElementById('dispatch-inputs')?.addEventListener('input', (event) => { fitTextarea(event?.target); });
+        const refChanged = () => {
+            state.generation++;
+            state.message = null;
+            invalidateSchema('Ref changed. Load inputs for this ref.');
+        };
+        const clearRef = () => { const ref = $(ID.ref); if (ref) ref.value = ''; };
+        $(ID.profile)?.addEventListener('change', () => { syncRepoOptions(); clearRef(); void loadReposAndWorkflows(); });
+        $(ID.repo)?.addEventListener('change', () => { clearRef(); void loadReposAndWorkflows(); });
+        $(ID.workflow)?.addEventListener('change', () => { void loadSchema(); });
+        $(ID.load)?.addEventListener('click', () => { void loadSchema(); });
+        // No 'change' listener: it fires on blur after Enter and would drop the just-loaded form.
+        $(ID.ref)?.addEventListener('input', refChanged);
+        $(ID.ref)?.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            void loadSchema();
+        });
+        // Delegated listeners: no per-keystroke reads or network.
+        $(ID.inputs)?.addEventListener('input', inputEdited);
+        $(ID.inputs)?.addEventListener('change', inputEdited);
         // Narrowing the window re-wraps open fields; unchanged text and width keep a manual resize.
         document.defaultView?.addEventListener?.('resize', () => fitTextareas());
-        document.getElementById('dispatch-form')?.addEventListener('submit', (event) => { void submit(event); });
-        document.getElementById('dispatch-close')?.addEventListener('click', () => close());
+        $('dispatch-form')?.addEventListener('submit', (event) => { void submit(event); });
+        $('dispatch-close')?.addEventListener('click', () => close());
         // closedby="any" needs Chrome 134; backdrop clicks only count when press and release are both outside the box (padding/scrollbar clicks also target the dialog).
-        const dialogEl = document.getElementById('dispatch-dialog');
+        const dialogEl = $(ID.dialog);
         const outsideBox = (event) => {
             const r = dialogEl.getBoundingClientRect();
             return event.target === dialogEl && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom);
@@ -676,15 +754,13 @@
             if (wasOutside && outsideBox(event)) close();
         });
         // Escape stops the lifetime synchronously; close only acts while still closed.
-        document.getElementById('dispatch-dialog')?.addEventListener('cancel', () => { noteClosed(); });
-        document.getElementById('dispatch-dialog')?.addEventListener('close', () => {
-            if ($('dispatch-dialog')?.open) return;
+        dialogEl?.addEventListener('cancel', () => { noteClosed(); });
+        dialogEl?.addEventListener('close', () => {
+            if (dialogEl.open) return;
             noteClosed();
         });
 
-
-
-        return { open, close, handleHidden, handleProfileChange, _state: state };
+        return { open, close, handleHidden, handleVisible, handleProfileChange, forgetDrafts, _state: state };
     }
 
     return { createDispatchController };
