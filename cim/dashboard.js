@@ -9,6 +9,7 @@
     const FILTERS_KEY = 'cim.filters';
     const FILTER_SELECTS = { profile: 'profile-filter', repo: 'repo-filter', workflow: 'workflow-filter', branch: 'branch-filter' };
     const CANCELLED = 'cancelled';
+    const WORKFLOW_RUN = 'Workflow run';
     const RERUN_PENDING = 'Rerun requested—waiting for new attempt.';
     const RERUN_UNCERTAIN = 'Request may have been accepted; check GitHub before retrying.';
     const CANCEL_REQUESTED = 'Cancel requested';
@@ -42,7 +43,7 @@
                     if (item.error && item.error.kind !== CANCELLED) runStore.errors.set(key, item.error.message);
                     else if (!item.error) runStore.errors.delete(key);
                 }
-                render();
+                update();
             }
             dropPendingFilters();
             updateMonitorLabel();
@@ -91,7 +92,7 @@
             labels: checkedInputs.map((input) => input.parentElement.textContent.trim()),
         };
     }
-    // Single predicate for the render loop and reconcileDetails: no checked status means everything is visible.
+    // No checked status means everything is visible.
     function matchesStatus(run, mode, checked) {
         if (!checked.size) return true;
         const hit =
@@ -114,7 +115,7 @@
     function dropPendingFilters() {
         if (!Object.keys(pendingFilters).length) return;
         for (const key of Object.keys(pendingFilters)) delete pendingFilters[key];
-        render();
+        update();
         saveFilters();
     }
     function restoreFilters() {
@@ -136,7 +137,7 @@
     function onFilterChange(key) {
         delete pendingFilters[key];
         saveFilters();
-        render();
+        update();
     }
     function updateStatusMenu() {
         const { mode, labels } = readStatusMenu();
@@ -146,6 +147,12 @@
             : labels.length <= 2
               ? `${verb}: ${labels.join(', ')}`
               : `${verb} ${labels.length} statuses`;
+    }
+    function workflowName(run) {
+        return run.name || run.display_title || WORKFLOW_RUN;
+    }
+    function branchName(run) {
+        return run.head_branch || 'Unknown';
     }
     function statusOf(run) {
         if (run.status === COMPLETED) {
@@ -207,25 +214,56 @@
             (event.detail === 0 || window.getSelection()?.isCollapsed !== false)
         );
     }
+    function readFilters() {
+        return {
+            search: $('search').value.trim().toLocaleLowerCase(),
+            repo: $('repo-filter').value,
+            workflow: $('workflow-filter').value,
+            branch: $('branch-filter').value,
+            status: readStatusMenu(),
+        };
+    }
+    // Everything but the profile filter, which also scopes the summary and the filter options.
+    function matchesFilters({ repo, profileName, run }, filters) {
+        const haystack = [repo, profileName, run.name, run.display_title, run.head_branch, run.event, run.actor?.login]
+            .join(' ')
+            .toLocaleLowerCase();
+        return (
+            (!filters.search || haystack.includes(filters.search)) &&
+            (filters.repo === ALL || repo === filters.repo) &&
+            (filters.workflow === ALL || workflowName(run) === filters.workflow) &&
+            (filters.branch === ALL || branchName(run) === filters.branch) &&
+            matchesStatus(run, filters.status.mode, filters.status.checked)
+        );
+    }
+    // Remembered choices wait until their option exists.
+    function restorePendingFilters() {
+        if (!Object.keys(pendingFilters).length) return;
+        if (state.profiles.some((profile) => profile.id === pendingFilters.profile)) {
+            state.profileFilter = pendingFilters.profile;
+            delete pendingFilters.profile;
+        }
+        drawFilterOptions();
+        for (const [key, id] of Object.entries(FILTER_SELECTS))
+            if (key !== 'profile' && [...$(id).options].some((option) => option.value === pendingFilters[key])) {
+                $(id).value = pendingFilters[key];
+                delete pendingFilters[key];
+            }
+    }
+    // For changes to what is visible; plain redraws call render().
+    function update() {
+        restorePendingFilters();
+        reconcileDetails(render());
+    }
+    // Draws the dashboard and returns the keys of the runs on screen.
     function render() {
         const list = $('run-list');
         const focusKey = document.activeElement?.dataset?.focusKey;
         const profiles = currentProfiles();
         $('setup-empty').hidden = profiles.length > 0;
         $('dashboard-content').hidden = profiles.length === 0;
-        $('profile-filter').replaceChildren(
-            new Option('All profiles', ALL),
-            ...state.profiles.map((profile) => new Option(profile.name, profile.id))
-        );
-        const hasProfile = (value) => [...$('profile-filter').options].some((option) => option.value === value);
-        if (pendingFilters.profile && hasProfile(pendingFilters.profile)) {
-            state.profileFilter = pendingFilters.profile;
-            delete pendingFilters.profile;
-        }
-        if (!hasProfile(state.profileFilter)) state.profileFilter = ALL;
-        $('profile-filter').value = state.profileFilter;
-        $('profile-filter').disabled = state.profiles.length === 0;
-        const chosen = $('profile-filter').value;
+        drawFilterOptions();
+        const chosen = state.profileFilter;
         const entries = [...runStore.runs.entries()]
             .filter(([, item]) => chosen === ALL || item.profileId === chosen)
             .sort(
@@ -258,30 +296,16 @@
             const profile = state.profiles.find((item) => item.id === profileId);
             if (profile) text(errors, 'div', `${profile.name} · ${repo}: ${message}`, 'repo-error');
         }
-        updateFilterOptions();
-        const search = $('search').value.trim().toLocaleLowerCase();
-        const profileFilter = $('profile-filter').value;
-        const repoFilter = $('repo-filter').value;
-        const workflowFilter = $('workflow-filter').value;
-        const branchFilter = $('branch-filter').value;
-        const { mode: statusMode, checked: checkedStatuses } = readStatusMenu();
+        const filters = readFilters();
         list.replaceChildren();
         if (!entries.length && state.initialLoading) text(list, 'div', 'Loading workflow runs…', 'history-note');
-        let visibleCount = 0;
-        for (const [, item] of entries) {
-            const { run, repo, profileId, profileName } = item;
+        const shown = entries.filter(([, item]) => matchesFilters(item, filters));
+        for (const [key, item] of shown) {
+            const { run, repo, profileName } = item;
             const status = statusOf(run);
-            const haystack = [repo, profileName, run.name, run.display_title, run.head_branch, run.event, run.actor?.login]
-                .join(' ')
-                .toLocaleLowerCase();
-            if (search && !haystack.includes(search)) continue;
-            if (repoFilter !== ALL && repo !== repoFilter) continue;
-            if (workflowFilter !== ALL && (run.name || run.display_title || 'Workflow run') !== workflowFilter) continue;
-            if (branchFilter !== ALL && (run.head_branch || 'Unknown') !== branchFilter) continue;
-            if (!matchesStatus(run, statusMode, checkedStatuses)) continue;
             const card = document.createElement('article');
             card.className = 'run-card';
-            const titleValue = run.display_title || run.name || 'Workflow run';
+            const titleValue = run.display_title || run.name || WORKFLOW_RUN;
             const statusNode = document.createElement('div');
             statusNode.className = `run-status status-${status.kind}`;
             const icon = document.createElement('span');
@@ -306,7 +330,6 @@
             time.title = run.created_at
                 ? `${run.created_at}${Number.isNaN(Date.parse(run.created_at)) ? ' (invalid timestamp)' : ''}`
                 : 'Timestamp unavailable';
-            const key = runKey(profileId, repo, run);
             const detail = runStore.details.get(key);
             const pending = runStore.pendingReruns.get(key);
             if (pending) {
@@ -361,42 +384,18 @@
             card.prepend(statusNode, identity);
             card.append(runNumber, time, actions, linkCell, panel);
             list.append(card);
-            visibleCount++;
         }
         if (focusKey) {
             const focused = [...list.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === focusKey);
             if (focused && !focused.disabled) focused.focus({ preventScroll: true });
             else focused?.closest('.run-card')?.querySelector('.run-toggle')?.focus({ preventScroll: true });
         }
-        reconcileDetails(
-            entries
-                .filter(([, item]) => {
-                    const haystack = [
-                        item.repo,
-                        item.profileName,
-                        item.run.name,
-                        item.run.display_title,
-                        item.run.head_branch,
-                        item.run.event,
-                        item.run.actor?.login,
-                    ]
-                        .join(' ')
-                        .toLocaleLowerCase();
-                    return (
-                        (!search || haystack.includes(search)) &&
-                        (repoFilter === ALL || item.repo === repoFilter) &&
-                        (workflowFilter === ALL || (item.run.name || item.run.display_title || 'Workflow run') === workflowFilter) &&
-                        (branchFilter === ALL || (item.run.head_branch || 'Unknown') === branchFilter) &&
-                        matchesStatus(item.run, statusMode, checkedStatuses)
-                    );
-                })
-                .map(([key]) => key)
-        );
         $('no-runs').hidden = entries.length > 0 || state.initialLoading || runStore.errors.size > 0;
-        $('filtered-empty').hidden = visibleCount > 0 || entries.length === 0;
-        const older = runStore.historyTargets(profileFilter === ALL ? null : profileFilter);
+        $('filtered-empty').hidden = shown.length > 0 || entries.length === 0;
+        const older = runStore.historyTargets(chosen === ALL ? null : chosen);
         $('older').disabled = !older.length || state.loading;
         $('older').textContent = state.loading ? 'Loading…' : 'Load older runs';
+        return shown.map(([key]) => key);
     }
     function jobState(job) {
         return job.conclusion || job.status || 'unknown';
@@ -707,7 +706,7 @@
             attempt: item.run.run_attempt,
             run: { ...item.run },
         };
-        const warning = `Request ${failedOnly ? 'failed jobs' : 'all jobs'} to rerun?\n\n${profile.name} · ${target.repo}\n${target.run.name || target.run.display_title || 'Workflow run'} · ${target.run.head_branch || 'ref unavailable'} · ${target.run.head_sha || 'commit unavailable'}\n\nGitHub reruns use the original actor's workflow privileges and may incur Actions usage charges.`;
+        const warning = `Request ${failedOnly ? 'failed jobs' : 'all jobs'} to rerun?\n\n${profile.name} · ${target.repo}\n${workflowName(target.run)} · ${target.run.head_branch || 'ref unavailable'} · ${target.run.head_sha || 'commit unavailable'}\n\nGitHub reruns use the original actor's workflow privileges and may incur Actions usage charges.`;
         if (!confirm(warning)) return;
         const entry = clientFor(profile),
             controller = new AbortController(),
@@ -770,7 +769,7 @@
             profile = state.profiles.find((candidate) => candidate.id === item.profileId),
             live = runStore.runs.get(key)?.run;
         if (!profile || document.visibilityState !== 'visible' || !canCancel(live, runStore.pendingCancels.get(key), Date.now())) return;
-        const warning = `Cancel this run?\n\n${profile.name} · ${item.repo}\n${live.name || live.display_title || 'Workflow run'} · ${live.head_branch || 'ref unavailable'} · #${live.run_number ?? '—'}\n\nSteps with if: always() still run before it stops.`;
+        const warning = `Cancel this run?\n\n${profile.name} · ${item.repo}\n${workflowName(live)} · ${live.head_branch || 'ref unavailable'} · #${live.run_number ?? '—'}\n\nSteps with if: always() still run before it stops.`;
         if (!confirm(warning)) return;
         const entry = clientFor(profile),
             controller = new AbortController(),
@@ -841,7 +840,7 @@
         if (pinOwned(profileId, repo, token) && !runStore.runs.has(key)) {
             seed();
             runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: 0 });
-            render();
+            update();
         }
         try {
             const metadata = await owned.entry.client.getRun(owner, name, runId, { signal: controller.signal });
@@ -857,7 +856,7 @@
                 const tracked = runStore.pendingDispatches.get(key);
                 runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: tracked?.attempts || 0 });
             } else runStore.pendingDispatches.delete(key);
-            render();
+            update();
         } catch (error) {
             if (controller.signal.aborted) return;
             if (state.pinOperations.get(key)?.controller !== controller || !pinOwned(profileId, repo, token)) return;
@@ -867,29 +866,32 @@
             const tracked = runStore.pendingDispatches.get(key);
             runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: tracked?.attempts || 0 });
             if (!runStore.runs.has(key) && pinOwned(profileId, repo, token)) seed();
-            render();
+            update();
         } finally {
             if (state.pinOperations.get(key)?.controller === controller) state.pinOperations.delete(key);
         }
     }
-    function updateFilterOptions() {
+    // Rebuilds the options from the loaded runs, keeping the current choices.
+    function drawFilterOptions() {
+        const profileSelect = $('profile-filter');
+        profileSelect.replaceChildren(
+            new Option('All profiles', ALL),
+            ...state.profiles.map((profile) => new Option(profile.name, profile.id))
+        );
+        if (!state.profiles.some((profile) => profile.id === state.profileFilter)) state.profileFilter = ALL;
+        profileSelect.value = state.profileFilter;
+        profileSelect.disabled = state.profiles.length === 0;
         const filter = (key, values, label) => {
             const select = $(FILTER_SELECTS[key]);
-            let prior = select.value;
+            const prior = select.value;
             select.replaceChildren(
                 new Option(`All ${label}`, ALL),
                 ...[...new Set(values)].sort().map((value) => new Option(value, value))
             );
             const has = (value) => [...select.options].some((option) => option.value === value);
-            if (pendingFilters[key] !== undefined && has(pendingFilters[key])) {
-                prior = pendingFilters[key];
-                delete pendingFilters[key];
-            }
             if (has(prior)) select.value = prior;
         };
-        const visible = [...runStore.runs.values()].filter(
-            (item) => $('profile-filter').value === ALL || item.profileId === $('profile-filter').value
-        );
+        const visible = [...runStore.runs.values()].filter((item) => state.profileFilter === ALL || item.profileId === state.profileFilter);
         filter(
             'repo',
             visible.map(({ repo }) => repo),
@@ -897,12 +899,12 @@
         );
         filter(
             'workflow',
-            visible.map(({ run }) => run.name || run.display_title || 'Workflow run'),
+            visible.map(({ run }) => workflowName(run)),
             'workflows'
         );
         filter(
             'branch',
-            visible.map(({ run }) => run.head_branch || 'Unknown'),
+            visible.map(({ run }) => branchName(run)),
             'branches'
         );
     }
@@ -1231,7 +1233,7 @@
         if (!changed.size && state.profiles.length) {
             state.profiles = profiles;
             for (const item of runStore.runs.values()) item.profileName = incoming.get(item.profileId)?.name || item.profileName;
-            render();
+            update();
             syncProfileUI();
             updateMonitorLabel();
             return;
@@ -1276,7 +1278,7 @@
             }
         }
         state.initialLoading = profiles.some((profile) => profile.token && profile.repos.length) && document.visibilityState === 'visible';
-        render();
+        update();
         syncProfileUI();
         updateMonitorLabel();
         if (!state.initialLoading && (document.visibilityState === 'visible' || !currentProfiles().length)) dropPendingFilters();
@@ -1323,7 +1325,7 @@
         } finally {
             done(op);
             state.loading = false;
-            render();
+            update();
         }
         if (errors.length) setFeedback(errors.join('\n'), 'error');
     }
@@ -1422,7 +1424,7 @@
     $('status-menu').addEventListener('change', () => {
         updateStatusMenu();
         saveFilters();
-        render();
+        update();
     });
     $('status-menu').addEventListener('keydown', (event) => {
         if (event.key === 'Escape' && $('status-menu').open) {
@@ -1433,7 +1435,7 @@
     document.addEventListener('click', (event) => {
         if (!$('status-menu').contains(event.target)) $('status-menu').open = false;
     });
-    $('search').addEventListener('input', render);
+    $('search').addEventListener('input', update);
     for (const [key, id] of Object.entries(FILTER_SELECTS))
         if (key !== 'profile') $(id).addEventListener('change', () => onFilterChange(key));
     document.addEventListener('visibilitychange', () => {
