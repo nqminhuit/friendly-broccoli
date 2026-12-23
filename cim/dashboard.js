@@ -1171,6 +1171,11 @@
         }
         return entry;
     }
+    // Automatic reads stop until Refresh, and the repository's error line says so.
+    function pauseRepo(entry, profileId, repo, error) {
+        entry.suspendedRepos.add(repoKey(repo));
+        runStore.errors.set(profileKey(profileId, repo), error.message);
+    }
     // Guarded exact-ID poll of one tracked run; returns how many requests it made.
     async function pollRun(key, tracked, { signal, epoch }, { settle, notFound }) {
         const { profileId, repo, runId, token } = tracked;
@@ -1187,7 +1192,7 @@
         } catch (error) {
             if (error.kind === CANCELLED || signal.aborted || epoch !== state.epoch) return 1;
             if (error.kind === NOT_FOUND && notFound) notFound(key, tracked);
-            else if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
+            else if (isAccessError(error)) pauseRepo(entry, profileId, repo, error);
         }
         return 1;
     }
@@ -1270,8 +1275,8 @@
                     runStore.errors.delete(key);
                 } catch (error) {
                     if (error.kind === CANCELLED || replaced()) continue;
-                    if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
-                    runStore.errors.set(key, error.message);
+                    if (isAccessError(error)) pauseRepo(entry, profile.id, repo, error);
+                    else runStore.errors.set(key, error.message);
                 }
                 scheduleUpdate();
             }
@@ -1467,7 +1472,7 @@
                     runStore.historyStarted.add(key);
                 } catch (error) {
                     if (error.kind === CANCELLED) break;
-                    if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
+                    if (isAccessError(error)) pauseRepo(entry, id, repo, error);
                     errors.push(`${profile.name} · ${repo}: ${error.message}`);
                 }
             }
