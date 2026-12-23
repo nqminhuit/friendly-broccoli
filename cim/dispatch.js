@@ -351,6 +351,8 @@
             const workflowOption = $(ID.workflow)?.selectedOptions[0];
             const workflowPath = workflowOption?.dataset.path || '';
             const workflowState = workflowOption?.dataset.state || ACTIVE;
+            // The previous target's status must not outlive its form.
+            state.message = null;
             invalidateSchema('');
             if (!profile || !entry || !entry.token || !selection.repo || !selection.workflowId || !selection.ref) {
                 invalidateSchema(!selection.ref ? 'Enter a branch or tag ref, then load inputs.' : '');
