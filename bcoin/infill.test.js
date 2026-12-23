@@ -2,7 +2,7 @@
 // The cases come from ecoin's test/ecoin-llama-test.el; "|" marks the caret.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildContext, postprocess, nextWord } = require('./infill.js');
+const { buildContext, postprocess, nextWord, cutBefore, cutAfter } = require('./infill.js');
 
 function at(marked, options) {
     const caret = marked.indexOf('|');
@@ -120,4 +120,38 @@ test('nextWord takes leading space plus a word or a punctuation run', () => {
     assert.equal(nextWord('\n    return 1'), '\n    return');
     assert.equal(nextWord('tiếng Việt'), 'tiếng');
     assert.equal(nextWord('   '), '   ');
+});
+
+// A text far beyond the limits: numbered lines of varying length, then lines of thousands of characters.
+const LONG_LINES = Array.from({ length: 600 }, (_, i) => `line ${i} ${'x'.repeat(i % 37)}`);
+LONG_LINES.push('y'.repeat(9000), 'z'.repeat(5000));
+const BIG = LONG_LINES.join('\n');
+
+// The caret at column col of line index n of BIG.
+function caretAt(n, col) {
+    let caret = 0;
+    for (let i = 0; i < n; i++) caret += LONG_LINES[i].length + 1;
+    return caret + col;
+}
+
+test('a window cut around the caret gives the same context as the whole text', () => {
+    const spots = [
+        ['near the start', caretAt(3, 2)],
+        ['in the middle', caretAt(300, 4)],
+        ['near the end', caretAt(600, 100)],
+        ['in a long line', caretAt(600, 4000)],
+        ['at a line start', caretAt(300, 0)],
+        ['at a line end', caretAt(300, LONG_LINES[300].length)],
+    ];
+    for (const [name, caret] of spots) {
+        const before = BIG.slice(0, caret);
+        const after = BIG.slice(caret);
+        const windowed = cutBefore(before) + cutAfter(after);
+        assert.deepEqual(buildContext(windowed, cutBefore(before).length), buildContext(BIG, caret), name);
+    }
+});
+
+test('the window start stays put while text is typed on the caret line', () => {
+    const before = LONG_LINES.slice(0, 500).join('\n') + '\nx = ';
+    assert.equal(cutBefore(before + 'abc'), cutBefore(before) + 'abc');
 });
