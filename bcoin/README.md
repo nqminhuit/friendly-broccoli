@@ -40,6 +40,6 @@ Bump `version` in `manifest.json` and merge to master: `.github/workflows/bcoin.
 ## Test
 
 ```sh
-node --test bcoin/infill.test.js
+node --test bcoin/infill.test.js bcoin/settings.test.js
 node --test bcoin/e2e.test.mjs  # bcoin and vtelex in headless Chrome against a fake /infill; skips without Chrome
 ```

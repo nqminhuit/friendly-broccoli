@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: node --test bcoin/infill.test.js
+      - run: node --test bcoin/infill.test.js bcoin/settings.test.js
       # The runner image ships Google Chrome, so this loads the real extension.
       - run: node --test bcoin/e2e.test.mjs
 
