@@ -1,17 +1,14 @@
 // Loads bcoin (and vtelex, which users run alongside it) into headless Chrome over CDP, against a fake
 // /infill server. Run: node --test bcoin/e2e.test.mjs (skips when Chrome is missing; set CHROME to its path).
-import { test, before, after } from 'node:test';
+import { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CHROME, it, launchChrome, sleep, until } from '../test/chrome.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VTELEX = path.join(HERE, '..', 'vtelex');
-const CHROME = [process.env.CHROME, '/opt/google/chrome/chrome', '/usr/bin/google-chrome'].find((p) => p && fs.existsSync(p));
 const KEY = 'test-key';
 const MODEL = 'test-model';
 const PAGE = '<!doctype html><body>'
@@ -52,47 +49,12 @@ const FAIL_PROMPT = 'hack = ';
 const SLOW_PROMPT = 'pick = ';
 const SLOW_MS = 1500;
 const PAUSE_MS = 700;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// Polls check until it returns a truthy value, so no test relies on a fixed wait for something that should happen.
-async function until(check, what, ms = 5000) {
-    const end = Date.now() + ms;
-    for (;;) {
-        const v = await check();
-        if (v) return v;
-        if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-        await sleep(50);
-    }
-}
-
 const requests = [];
 let answered = 0;
 // The fake server answers /models with one model, or with several when this is 'several'.
 let modelsMode = 'one';
 let bcoinId;
-let chrome, server, ws, profile, site, bcoinWorker, vtelexWorker, page;
-let nextId = 0;
-const pending = new Map();
-
-function send(method, params = {}, sessionId) {
-    return new Promise((resolve) => {
-        const id = ++nextId;
-        pending.set(id, resolve);
-        ws.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-}
-
-async function evaluate(sessionId, expression) {
-    const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
-    if (r.result.exceptionDetails) throw new Error(r.result.exceptionDetails.exception.description);
-    return r.result.result.value;
-}
-
-async function attach(match) {
-    const { targetInfos } = (await send('Target.getTargets')).result;
-    const target = targetInfos.find(match);
-    return (await send('Target.attachToTarget', { targetId: target.targetId, flatten: true })).result.sessionId;
-}
+let browser, send, evaluate, attach, navigate, server, site, bcoinWorker, vtelexWorker, page;
 
 const settingsJs = (pageContext) => `chrome.storage.local.set({ settings: { url: '${site}', key: '${KEY}', model: '${MODEL}', nPredict: 64, tMaxPredictMs: 250, pageContext: ${pageContext} } })`;
 const toggle = (worker) => evaluate(worker, `(async () => {
@@ -163,63 +125,21 @@ before(async () => {
     });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     site = `http://127.0.0.1:${server.address().port}`;
-    profile = fs.mkdtempSync(path.join(os.tmpdir(), 'bcoin-e2e-'));
-    // Some runner images block Chrome's sandbox (AppArmor user namespaces), so CI runs without it.
-    const sandbox = process.env.CI ? ['--no-sandbox'] : [];
-    chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
-                            '--no-first-run', '--enable-unsafe-extension-debugging', ...sandbox, 'about:blank'],
-                   { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    chrome.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
-    const portFile = path.join(profile, 'DevToolsActivePort');
-    let version;
-    for (let i = 0; i < 150 && !version && chrome.exitCode === null; i++) {
-        try {
-            const port = fs.readFileSync(portFile, 'utf8').split('\n')[0];
-            version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-        } catch {
-            await sleep(200);
-        }
-    }
-    if (!version) throw new Error(`Chrome did not start (exit ${chrome.exitCode}):\n${stderr}`);
-    ws = new WebSocket(version.webSocketDebuggerUrl);
-    await new Promise((r) => { ws.onopen = r; });
-    ws.onmessage = (m) => {
-        const d = JSON.parse(m.data);
-        if (pending.has(d.id)) { pending.get(d.id)(d); pending.delete(d.id); }
-    };
-    bcoinId = (await send('Extensions.loadUnpacked', { path: HERE })).result.id;
-    const vtelexId = (await send('Extensions.loadUnpacked', { path: VTELEX })).result.id;
-    await sleep(1000);
-    bcoinWorker = await attach((t) => t.type === 'service_worker' && t.url.includes(bcoinId));
-    vtelexWorker = await attach((t) => t.type === 'service_worker' && t.url.includes(vtelexId));
+    browser = await launchChrome({ extensions: [HERE, VTELEX] });
+    ({ send, evaluate, attach, navigate } = browser);
+    bcoinId = browser.extensionIds[0];
+    bcoinWorker = await browser.attachWorker(bcoinId);
+    vtelexWorker = await browser.attachWorker(browser.extensionIds[1]);
     await evaluate(bcoinWorker, settingsJs(false));
     page = await attach((t) => t.type === 'page');
-    await send('Page.navigate', { url: site + '/' }, page);
-    await sleep(800);
+    await navigate(page, site + '/');
 });
 
 after(async () => {
     if (!CHROME) return;
     if (server) server.close();
-    if (chrome && chrome.exitCode === null) {
-        const exited = new Promise((r) => chrome.once('exit', r));
-        // Not awaited: a wedged Chrome may never answer, and the kill below covers that.
-        if (ws && ws.readyState === WebSocket.OPEN) send('Browser.close');
-        else chrome.kill();
-        const killer = setTimeout(() => chrome.kill('SIGKILL'), 5000);
-        await exited;
-        clearTimeout(killer);
-    }
-    if (ws) ws.close();
-    try {
-        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    } catch {
-        // Left for the OS to clean.
-    }
+    if (browser) await browser.close();
 });
-
-const it = (name, fn) => test(name, { skip: !CHROME && 'Chrome not found' }, fn);
 
 it('a site that is off sends nothing', async () => {
     assert.equal(await badge(), '');
@@ -230,8 +150,7 @@ it('a site that is off sends nothing', async () => {
 
 it('after a pause the suggestion shows as a ghost', async () => {
     await toggle(bcoinWorker);
-    await sleep(200);
-    assert.equal(await badge(), 'AI');
+    await until(async () => (await badge()) === 'AI', 'the AI badge');
     await reset('#t');
     await type('#t', 'x = ');
     await sleep(PAUSE_MS);
@@ -523,8 +442,8 @@ it('a server error shows ! on the badge and pauses requests', async () => {
 let options;
 async function openOptions() {
     if (options) return options;
-    const { targetId } = (await send('Target.createTarget', { url: `chrome-extension://${bcoinId}/options.html` })).result;
-    options = (await send('Target.attachToTarget', { targetId, flatten: true })).result.sessionId;
+    const { targetId } = await send('Target.createTarget', { url: `chrome-extension://${bcoinId}/options.html` });
+    options = (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
     await until(() => evaluate(options, `document.getElementById('url').value !== ''`).catch(() => false), 'the options page to load');
     return options;
 }

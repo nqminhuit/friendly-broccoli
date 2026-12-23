@@ -4,9 +4,9 @@ name: vtelex
 on:
   push:
     branches: [master]
-    paths: ["vtelex/**", ".github/workflows/vtelex.yml", ".github/workflows/release-extension.yml"]
+    paths: ["vtelex/**", "test/**", ".github/workflows/vtelex.yml", ".github/workflows/release-extension.yml"]
   pull_request:
-    paths: ["vtelex/**", ".github/workflows/vtelex.yml", ".github/workflows/release-extension.yml"]
+    paths: ["vtelex/**", "test/**", ".github/workflows/vtelex.yml", ".github/workflows/release-extension.yml"]
 
 permissions:
   contents: read

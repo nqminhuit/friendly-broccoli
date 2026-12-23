@@ -8,6 +8,8 @@ The exceptions are three browser extensions, plain JavaScript with no build, eac
 - `bcoin/`: inline FIM suggestions in textareas and rich editors from a local llama.cpp server, the browser sibling of ecoin. Tests: `node --test bcoin/infill.test.js bcoin/settings.test.js`, plus `bcoin/e2e.test.mjs` (bcoin and vtelex against a fake `/infill`). See `bcoin/README.md`.
 - `cim/`: GitHub Actions monitoring and dispatch across account profiles. Tests: `node --test cim/*.test.cjs`, plus `cim/e2e.test.mjs`, which mocks GitHub in headless Chrome. See `cim/README.md`.
 
+The browser e2e suites share `test/chrome.mjs` (Chrome launch and CDP helpers); it sits outside the extension folders, so release zips never ship it.
+
 ## Commands
 
 The containerized tools have no local lint or tests; they are built by manually dispatched workflows (the extensions' node tests above do run locally):

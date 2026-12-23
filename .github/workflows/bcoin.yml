@@ -4,9 +4,9 @@ name: bcoin
 on:
   push:
     branches: [master]
-    paths: ["bcoin/**", "vtelex/**", ".github/workflows/bcoin.yml", ".github/workflows/release-extension.yml"]
+    paths: ["bcoin/**", "vtelex/**", "test/**", ".github/workflows/bcoin.yml", ".github/workflows/release-extension.yml"]
   pull_request:
-    paths: ["bcoin/**", "vtelex/**", ".github/workflows/bcoin.yml", ".github/workflows/release-extension.yml"]
+    paths: ["bcoin/**", "vtelex/**", "test/**", ".github/workflows/bcoin.yml", ".github/workflows/release-extension.yml"]
 
 permissions:
   contents: read
