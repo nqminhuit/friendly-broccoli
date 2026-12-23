@@ -1,8 +1,8 @@
 (() => {
-    const store = new CimSettings.SettingsStore(chrome.storage);
+    const settingsStore = new CimSettings.SettingsStore(chrome.storage);
+    const runStore = new CimRunStore.RunStore();
     const $ = (id) => document.getElementById(id);
     const ALL = 'all';
-    const KEY_SEPARATOR = '\u0000';
     const COMPLETED = 'completed';
     const SHOW = 'show';
     const HIDE = 'hide';
@@ -12,26 +12,18 @@
     const RERUN_PENDING = 'Rerun requested—waiting for new attempt.';
     const RERUN_UNCERTAIN = 'Request may have been accepted; check GitHub before retrying.';
     const CANCEL_REQUESTED = 'Cancel requested';
-    const { isAttemptAdvance: attemptAdvance, mergeRunMetadata: mergeRun, rerunBlockReason, canCancel } = globalThis.CimRunState;
+    const { isAttemptAdvance: attemptAdvance, rerunBlockReason, canCancel } = globalThis.CimRunState;
+    const { repoKey, profileKey, runKey, parseKey, resetJobs } = globalThis.CimRunStore;
     const { ACTIVE_RUN_STATUSES: activeStates, safeGitHubUrl } = globalThis.CimGitHubRules;
     const state = {
         profiles: [],
         selected: '',
         editingId: null,
         profileFilter: ALL,
-        runs: new Map(),
-        latestLinks: new Map(),
-        historyLinks: new Map(),
-        historyStarted: new Set(),
-        errors: new Map(),
         clients: new Map(),
         operations: new Set(),
-        details: new Map(),
         detailOperations: new Map(),
         pinOperations: new Map(),
-        pendingReruns: new Map(),
-        pendingCancels: new Map(),
-        pendingDispatches: new Map(),
         loading: false,
         initialLoading: false,
         epoch: 0,
@@ -39,9 +31,6 @@
         writeBusy: false,
         dispatchController: null,
     };
-    const profileKey = (id, repo) => `${id}${KEY_SEPARATOR}${repo.toLocaleLowerCase('en-US')}`;
-    const runKey = (id, repo, run) => `${profileKey(id, repo)}${KEY_SEPARATOR}${run.id}`;
-    const repoKey = (repo) => repo.toLocaleLowerCase('en-US');
     const monitor = new CimMonitor.ForegroundMonitor({
         cycle: refreshLatest,
         onCycle: (error, result) => {
@@ -50,8 +39,8 @@
             else {
                 setFeedback('', '');
                 for (const [key, item] of result.results) {
-                    if (item.error && item.error.kind !== CANCELLED) state.errors.set(key, item.error.message);
-                    else if (!item.error) state.errors.delete(key);
+                    if (item.error && item.error.kind !== CANCELLED) runStore.errors.set(key, item.error.message);
+                    else if (!item.error) runStore.errors.delete(key);
                 }
                 render();
             }
@@ -237,15 +226,13 @@
         $('profile-filter').value = state.profileFilter;
         $('profile-filter').disabled = state.profiles.length === 0;
         const chosen = $('profile-filter').value;
-        const entries = [...state.runs.entries()]
+        const entries = [...runStore.runs.entries()]
             .filter(([, item]) => chosen === ALL || item.profileId === chosen)
             .sort(
                 (a, b) =>
                     Date.parse(b[1].run.created_at || '') - Date.parse(a[1].run.created_at || '') ||
                     String(a[1].run.id).localeCompare(String(b[1].run.id))
             );
-        for (const [key] of [...state.pendingCancels])
-            if (!activeStates.has(state.runs.get(key)?.run.status)) state.pendingCancels.delete(key);
         const active = entries.filter(([, item]) => activeStates.has(item.run.status)).length;
         $('summary').replaceChildren();
         for (const [number, label] of [
@@ -258,23 +245,17 @@
             item.append(document.createTextNode(label));
             $('summary').append(item);
         }
-        const repoLoads = new Map();
-        for (const profile of profiles)
-            for (const repo of profile.repos) {
-                const key = profileKey(profile.id, repo);
-                repoLoads.set(key, [...state.runs.values()].filter((item) => profileKey(item.profileId, item.repo) === key).length);
-            }
         $('history-note').textContent =
             profiles
                 .flatMap((profile) =>
-                    profile.repos.map((repo) => `${profile.name} · ${repo}: ${repoLoads.get(profileKey(profile.id, repo)) || 0} loaded`)
+                    profile.repos.map((repo) => `${profile.name} · ${repo}: ${runStore.countFor(profile.id, repo)} loaded`)
                 )
                 .join(' · ') + '. Latest 30 per repository load first; use Load older runs to browse further.';
         const errors = $('repo-errors');
         errors.replaceChildren();
-        for (const [key, message] of state.errors) {
-            const [id, repo] = key.split(KEY_SEPARATOR);
-            const profile = state.profiles.find((item) => item.id === id);
+        for (const [key, message] of runStore.errors) {
+            const { profileId, repo } = parseKey(key);
+            const profile = state.profiles.find((item) => item.id === profileId);
             if (profile) text(errors, 'div', `${profile.name} · ${repo}: ${message}`, 'repo-error');
         }
         updateFilterOptions();
@@ -326,14 +307,13 @@
                 ? `${run.created_at}${Number.isNaN(Date.parse(run.created_at)) ? ' (invalid timestamp)' : ''}`
                 : 'Timestamp unavailable';
             const key = runKey(profileId, repo, run);
-            const detail = state.details.get(key);
-            const pending =
-                state.pendingReruns.get(key) || (detail?.pending ? { message: detail.pending, ambiguous: detail.ambiguous } : null);
+            const detail = runStore.details.get(key);
+            const pending = runStore.pendingReruns.get(key);
             if (pending) {
                 const pendingNode = text(statusNode, 'span', pending.ambiguous ? 'Rerun uncertain' : 'Rerun pending', 'rerun-pending');
                 pendingNode.title = pending.message;
             }
-            const cancel = state.pendingCancels.get(key);
+            const cancel = runStore.pendingCancels.get(key);
             if (cancel && !cancel.inFlight) text(statusNode, 'span', CANCEL_REQUESTED, 'rerun-pending');
             const actions = document.createElement('div');
             actions.className = 'run-actions';
@@ -412,12 +392,10 @@
                 })
                 .map(([key]) => key)
         );
-        $('no-runs').hidden = entries.length > 0 || state.initialLoading || state.errors.size > 0;
+        $('no-runs').hidden = entries.length > 0 || state.initialLoading || runStore.errors.size > 0;
         $('filtered-empty').hidden = visibleCount > 0 || entries.length === 0;
-        const selectedEntries = [...state.historyLinks.entries()].filter(
-            ([key, url]) => url && (profileFilter === ALL || key.startsWith(`${profileFilter}${KEY_SEPARATOR}`))
-        );
-        $('older').disabled = !selectedEntries.length || state.loading;
+        const older = runStore.historyTargets(profileFilter === ALL ? null : profileFilter);
+        $('older').disabled = !older.length || state.loading;
         $('older').textContent = state.loading ? 'Loading…' : 'Load older runs';
     }
     function jobState(job) {
@@ -486,7 +464,9 @@
         head.append(refreshButton);
         panel.append(head);
         if (detail.error) text(panel, 'p', `${detail.stale ? 'Showing stale details. ' : ''}${detail.error}`, 'detail-error');
-        if (detail.pending) text(panel, 'p', detail.pending, 'rerun-pending');
+        const key = runKey(item.profileId, item.repo, item.run);
+        const tracked = runStore.pendingReruns.get(key);
+        if (tracked) text(panel, 'p', tracked.message, 'rerun-pending');
         // A cached empty snapshot stays on screen while it refreshes; only an unresolved
         // first fetch (nothing loaded yet) has to withhold the empty notice.
         if ((!detail.loading || detail.loaded) && !detail.error && jobs.length === 0)
@@ -529,13 +509,6 @@
             }
             panel.append(box);
         }
-        const key = runKey(item.profileId, item.repo, item.run);
-        const tracked = state.pendingReruns.get(key);
-        if (tracked && !detail.pending) {
-            detail.pending = tracked.message;
-            detail.pendingAttempt = tracked.baseAttempt;
-            detail.ambiguous = tracked.ambiguous;
-        }
         const controls = document.createElement('div');
         controls.className = 'rerun-controls';
         for (const [failedOnly, label] of [
@@ -548,93 +521,83 @@
             button.textContent = label;
             button.dataset.focusKey = `${key}:${failedOnly ? 'failed' : 'all'}`;
             const reason = rerunBlockReason(run, { failedOnly, jobs, now: Date.now() });
-            const blocked = Boolean(tracked) || detail.rerunBusy || detail.pending;
+            const blocked = Boolean(tracked) || detail.rerunBusy;
             button.disabled = Boolean(reason || blocked);
-            if (reason || detail.pending || tracked) button.title = reason || 'Waiting for GitHub to confirm a new attempt.';
+            if (reason || tracked) button.title = reason || 'Waiting for GitHub to confirm a new attempt.';
             button.addEventListener('click', () => rerun(item, failedOnly));
             controls.append(button);
             if (reason) text(controls, 'span', reason, 'rerun-reason');
         }
-        if (detail.pending && detail.ambiguous) {
+        if (tracked?.ambiguous) {
             const acknowledge = document.createElement('button');
             acknowledge.type = 'button';
             acknowledge.className = 'button quiet';
             acknowledge.dataset.focusKey = `${key}:acknowledge`;
             acknowledge.textContent = 'I checked GitHub; allow another request';
             acknowledge.addEventListener('click', () => {
-                detail.pending = '';
-                detail.ambiguous = false;
                 detail.rerunBusy = false;
-                state.pendingReruns.delete(key);
+                runStore.pendingReruns.delete(key);
                 render();
             });
             controls.append(acknowledge);
         }
         panel.append(controls);
     }
-    function clearPending(key) {
-        state.pendingReruns.delete(key);
-        const detail = state.details.get(key);
-        if (detail && !detail.rerunBusy) {
-            detail.pending = '';
-            detail.pendingAttempt = null;
-            detail.ambiguous = false;
-        }
-    }
-    function trackPending(key, info) {
-        state.pendingReruns.set(key, info);
-        const detail = state.details.get(key);
-        if (detail) {
-            detail.pending = info.message;
-            detail.pendingAttempt = info.baseAttempt;
-            detail.ambiguous = info.ambiguous;
-        }
-    }
     function reconcileDetails(visibleKeys) {
         const visible = new Set(visibleKeys);
         state.visibleKeys = visible;
         // Abort hidden job fetches but keep pending exact-ID tracking; clear stale loading UI.
-        for (const [key, op] of state.detailOperations)
-            if (!visible.has(key) && op.controller) {
+        for (const key of state.detailOperations.keys()) if (!visible.has(key)) abortDetails(key);
+    }
+    function abortDetails(key) {
+        const op = state.detailOperations.get(key);
+        if (!op) return;
+        op.controller.abort();
+        state.detailOperations.delete(key);
+        const detail = runStore.details.get(key);
+        if (detail) detail.loading = false;
+    }
+    // Detail and pin operations are forgotten at once; the others remove themselves when they settle.
+    function abortOperations(matches = () => true) {
+        for (const op of state.operations) if (matches(op)) op.controller.abort();
+        for (const [key, op] of state.detailOperations) if (matches(op)) abortDetails(key);
+        for (const [key, op] of state.pinOperations)
+            if (matches(op)) {
                 op.controller.abort();
-                state.detailOperations.delete(key);
-                const detail = state.details.get(key);
-                if (detail) detail.loading = false;
+                state.pinOperations.delete(key);
             }
     }
     function toggleDetails(key) {
-        const detail = state.details.get(key) || {
+        const detail = runStore.details.get(key) || {
             expanded: false,
             jobs: [],
             total: 0,
             attempt: null,
-            pending: '',
             loading: false,
             error: '',
         };
         detail.expanded = !detail.expanded;
-        state.details.set(key, detail);
+        runStore.details.set(key, detail);
         if (detail.expanded) void loadDetails(key, true);
         else {
-            state.detailOperations.get(key)?.controller.abort();
-            state.detailOperations.delete(key);
+            abortDetails(key);
             detail.loading = false;
         }
         render();
     }
     // Returns how many GitHub requests it made, for the poll's request budget.
     async function loadDetails(key, force = false) {
-        const live = state.runs.get(key),
-            detail = state.details.get(key);
+        const live = runStore.runs.get(key),
+            detail = runStore.details.get(key);
         if (
             !live ||
             !detail?.expanded ||
-            (detail.permissionDenied && !detail.pending && !state.pendingReruns.get(key) && !activeStates.has(live.run.status)) ||
+            (detail.permissionDenied && !runStore.pendingReruns.get(key) && !activeStates.has(live.run.status)) ||
             document.visibilityState !== 'visible' ||
             state.detailOperations.has(key)
         )
             return 0;
-        if (!force && detail.loaded && !detail.pending && !state.pendingReruns.get(key) && !activeStates.has(live.run.status)) return 0;
+        if (!force && detail.loaded && !runStore.pendingReruns.get(key) && !activeStates.has(live.run.status)) return 0;
         const profile = state.profiles.find((candidate) => candidate.id === live.profileId),
             entry = profile && clientFor(profile);
         if (!profile || !entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(live.repo))) return 0;
@@ -651,7 +614,7 @@
         const current = () => {
             if (controller.signal.aborted || state.detailOperations.get(key) !== op) return false;
             if (state.clients.get(target.profileId) !== entry || entry.token !== target.token) return false;
-            const item = state.runs.get(key);
+            const item = runStore.runs.get(key);
             return Boolean(
                 item && item.profileId === target.profileId && item.repo === target.repo && String(item.run.id) === String(target.runId)
             );
@@ -661,29 +624,23 @@
             requests++;
             const metadata = await entry.client.getRun(owner, repo, target.runId, { signal: controller.signal });
             if (!current()) return requests;
-            const merged = mergeRun(state.runs.get(key).run, metadata);
-            if (!merged.downgraded) state.runs.get(key).run = merged.run;
-            const attempt = merged.downgraded ? detail.attempt : (metadata.run_attempt ?? detail.attempt);
-            if (attemptAdvance(detail.attempt, attempt)) {
-                detail.jobs = [];
-                detail.total = 0;
-                detail.loaded = false;
-                detail.attempt = attempt;
-            } else if (detail.attempt === null || detail.attempt === undefined) detail.attempt = attempt;
-            const tracked = state.pendingReruns.get(key);
-            const pendingAttempt = tracked?.baseAttempt ?? detail.pendingAttempt;
-            const hasPending = Boolean(tracked || detail.pending);
+            const { downgraded } = runStore.applyRun(
+                { profileId: target.profileId, profileName: live.profileName, repo: target.repo, run: metadata },
+                { loadingJobs: true }
+            );
+            const attempt = downgraded ? detail.attempt : (metadata.run_attempt ?? detail.attempt);
+            if (attemptAdvance(detail.attempt, attempt)) resetJobs(detail, attempt, { keepStale: true });
+            else if (detail.attempt === null || detail.attempt === undefined) detail.attempt = attempt;
+            const tracked = runStore.pendingReruns.get(key);
+            const pendingAttempt = tracked?.baseAttempt;
+            const hasPending = Boolean(tracked);
             if (hasPending && pendingAttempt !== undefined && pendingAttempt !== null && !attemptAdvance(pendingAttempt, attempt)) {
-                detail.jobs = [];
-                detail.total = 0;
-                detail.loaded = false;
-                detail.stale = false;
+                resetJobs(detail, detail.attempt);
                 return requests;
             }
             if (hasPending && attemptAdvance(pendingAttempt, attempt) && detail.permissionDenied) {
-                clearPending(key);
+                runStore.pendingReruns.delete(key);
                 detail.error = 'A new attempt started, but GitHub denied access to its job details.';
-                detail.ambiguous = false;
                 return requests;
             }
             if (detail.permissionDenied && !hasPending) return requests;
@@ -714,7 +671,7 @@
             detail.stale = false;
             detail.error = '';
             detail.refreshAfterAttempt = false;
-            if (hasPending && attemptAdvance(pendingAttempt, detail.attempt)) clearPending(key);
+            if (hasPending && attemptAdvance(pendingAttempt, detail.attempt)) runStore.pendingReruns.delete(key);
         } catch (error) {
             if (current() && error.kind !== CANCELLED) {
                 detail.error = error.message || 'Could not load run details.';
@@ -724,20 +681,19 @@
             if (state.detailOperations.get(key) === op) {
                 state.detailOperations.delete(key);
                 detail.loading = false;
-                if (state.details.get(key) === detail) render();
+                if (runStore.details.get(key) === detail) render();
             }
         }
         return requests;
     }
     async function rerun(item, failedOnly) {
         const key = runKey(item.profileId, item.repo, item.run),
-            detail = state.details.get(key),
+            detail = runStore.details.get(key),
             profile = state.profiles.find((candidate) => candidate.id === item.profileId);
         if (
             !detail ||
             detail.rerunBusy ||
-            detail.pending ||
-            state.pendingReruns.has(key) ||
+            runStore.pendingReruns.has(key) ||
             !profile ||
             document.visibilityState !== 'visible' ||
             rerunBlockReason(item.run, { failedOnly, jobs: detail.jobs, now: Date.now() })
@@ -759,8 +715,19 @@
         // Ownership (credential/target) is separate from signal cancellation so a sent POST stays uncertain.
         const owned = () => state.clients.get(target.profileId) === entry && entry.token === target.token;
         const PROFILE_CHANGED = 'The selected profile changed. Reopen the run before retrying.';
+        const track = (ambiguous) => {
+            runStore.pendingReruns.set(key, {
+                profileId: target.profileId,
+                repo: target.repo,
+                runId: target.runId,
+                baseAttempt: target.attempt,
+                token: target.token,
+                ambiguous,
+                message: ambiguous ? RERUN_UNCERTAIN : RERUN_PENDING,
+            });
+            resetJobs(detail, detail.attempt);
+        };
         detail.rerunBusy = true;
-        detail.pendingAttempt = target.attempt;
         state.operations.add(op);
         render();
         try {
@@ -771,75 +738,38 @@
             if (!owned()) return;
             if (controller.signal.aborted) {
                 // Confirmed send raced with hide: keep uncertain until the user verifies.
-                if (state.details.get(key) === detail) {
+                if (runStore.details.get(key) === detail) {
                     detail.rerunBusy = false;
-                    trackPending(key, {
-                        profileId: target.profileId,
-                        repo: target.repo,
-                        runId: target.runId,
-                        baseAttempt: target.attempt,
-                        token: target.token,
-                        ambiguous: true,
-                        message: RERUN_UNCERTAIN,
-                    });
-                    detail.jobs = [];
-                    detail.total = 0;
-                    detail.loaded = false;
-                    detail.stale = false;
+                    track(true);
                 }
                 return;
             }
-            trackPending(key, {
-                profileId: target.profileId,
-                repo: target.repo,
-                runId: target.runId,
-                baseAttempt: target.attempt,
-                token: target.token,
-                ambiguous: false,
-                message: RERUN_PENDING,
-            });
             detail.rerunBusy = false;
-            detail.jobs = [];
-            detail.total = 0;
-            detail.loaded = false;
-            detail.stale = false;
+            track(false);
             void loadDetails(key, true);
         } catch (error) {
             // Replaced or removed target discards its private UI; unrelated profiles stay owned.
             if (!owned()) {
-                if (state.details.get(key) === detail) {
+                if (runStore.details.get(key) === detail) {
                     detail.rerunBusy = false;
                     render();
                 }
                 return;
             }
-            if (state.details.get(key) !== detail) return;
+            if (runStore.details.get(key) !== detail) return;
             detail.rerunBusy = false;
-            if (error.ambiguous) {
-                trackPending(key, {
-                    profileId: target.profileId,
-                    repo: target.repo,
-                    runId: target.runId,
-                    baseAttempt: target.attempt,
-                    token: target.token,
-                    ambiguous: true,
-                    message: RERUN_UNCERTAIN,
-                });
-                detail.jobs = [];
-                detail.total = 0;
-                detail.loaded = false;
-                detail.stale = false;
-            } else if (error.kind !== CANCELLED) detail.error = error.message;
+            if (error.ambiguous) track(true);
+            else if (error.kind !== CANCELLED) detail.error = error.message;
         } finally {
             done(op);
-            if (state.details.get(key) === detail) render();
+            if (runStore.details.get(key) === detail) render();
         }
     }
     async function cancelRun(item) {
         const key = runKey(item.profileId, item.repo, item.run),
             profile = state.profiles.find((candidate) => candidate.id === item.profileId),
-            live = state.runs.get(key)?.run;
-        if (!profile || document.visibilityState !== 'visible' || !canCancel(live, state.pendingCancels.get(key), Date.now())) return;
+            live = runStore.runs.get(key)?.run;
+        if (!profile || document.visibilityState !== 'visible' || !canCancel(live, runStore.pendingCancels.get(key), Date.now())) return;
         const warning = `Cancel this run?\n\n${profile.name} · ${item.repo}\n${live.name || live.display_title || 'Workflow run'} · ${live.head_branch || 'ref unavailable'} · #${live.run_number ?? '—'}\n\nSteps with if: always() still run before it stops.`;
         if (!confirm(warning)) return;
         const entry = clientFor(profile),
@@ -848,19 +778,19 @@
             token = profile.token;
         const owned = () => state.clients.get(profile.id) === entry && entry.token === token;
         const tracked = { profileId: profile.id, repo: item.repo, runId: live.id, token, at: Date.now(), inFlight: true };
-        state.pendingCancels.set(key, tracked);
+        runStore.pendingCancels.set(key, tracked);
         state.operations.add(op);
         render();
         try {
             await entry.client.cancelRun(item.repo.split('/')[0], item.repo.split('/')[1], live.id, { signal: controller.signal });
             if (!owned()) return;
-            if (state.pendingCancels.get(key) === tracked) {
+            if (runStore.pendingCancels.get(key) === tracked) {
                 tracked.inFlight = false;
                 tracked.at = Date.now();
             }
             void monitor.refresh();
         } catch (error) {
-            if (state.pendingCancels.get(key) === tracked) state.pendingCancels.delete(key);
+            if (runStore.pendingCancels.get(key) === tracked) runStore.pendingCancels.delete(key);
             if (!owned() || (error.kind === CANCELLED && !error.ambiguous)) return;
             if (error.ambiguous)
                 setFeedback('The cancel request may not have reached GitHub; check the run and try again if it is still going.', 'error');
@@ -884,18 +814,17 @@
     async function pinDispatchedRun({ profileId, repo, runId, token, htmlUrl }) {
         const owned = pinOwned(profileId, repo, token);
         if (!owned) return;
-        const key = `${profileId}${KEY_SEPARATOR}${repo.toLocaleLowerCase('en-US')}${KEY_SEPARATOR}${runId}`;
+        const key = runKey(profileId, repo, { id: runId });
         // Hidden dashboards never fire the pin GET; memory tracking resumes on visible poll.
         if (document.visibilityState !== 'visible') {
-            if (pinOwned(profileId, repo, token)) state.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: 0 });
+            if (pinOwned(profileId, repo, token)) runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: 0 });
             return;
         }
         const controller = new AbortController();
         state.pinOperations.set(key, { controller, profileId, token, repo, runId });
         const [owner, name] = repo.split('/');
-        // Seed the exact returned ID only while the target is still owned.
-        if (pinOwned(profileId, repo, token) && !state.runs.has(key)) {
-            state.runs.set(key, {
+        const seed = () =>
+            runStore.applyRun({
                 profileId,
                 profileName: owned.profile.name,
                 repo,
@@ -908,30 +837,26 @@
                     created_at: new Date().toISOString(),
                 },
             });
-            state.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: 0 });
+        // Seed the exact returned ID only while the target is still owned.
+        if (pinOwned(profileId, repo, token) && !runStore.runs.has(key)) {
+            seed();
+            runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: 0 });
             render();
         }
         try {
             const metadata = await owned.entry.client.getRun(owner, name, runId, { signal: controller.signal });
             if (controller.signal.aborted) return;
             if (state.pinOperations.get(key)?.controller !== controller || !pinOwned(profileId, repo, token)) return;
-            const live = state.runs.get(key);
-            const base = live ? mergeRun(live.run, metadata) : { run: metadata, advanced: false, downgraded: false };
-            if (base.downgraded) return;
+            const run = runStore.runs.has(key)
+                ? metadata
+                : { ...metadata, html_url: safeGitHubUrl(htmlUrl) || metadata.html_url || htmlUrl };
+            const profileName = pinOwned(profileId, repo, token).profile.name;
             // Pin exact returned ID; never overwrite an unrelated concurrent new run.
-            if (live) live.run = base.run;
-            else if (pinOwned(profileId, repo, token))
-                state.runs.set(key, {
-                    profileId,
-                    profileName: owned.profile.name,
-                    repo,
-                    run: { ...base.run, html_url: safeGitHubUrl(htmlUrl) || base.run.html_url || htmlUrl },
-                });
-            else return;
-            if (base.run.status !== COMPLETED) {
-                const tracked = state.pendingDispatches.get(key);
-                state.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: tracked?.attempts || 0 });
-            } else state.pendingDispatches.delete(key);
+            if (runStore.applyRun({ profileId, profileName, repo, run }).downgraded) return;
+            if (runStore.runs.get(key).run.status !== COMPLETED) {
+                const tracked = runStore.pendingDispatches.get(key);
+                runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: tracked?.attempts || 0 });
+            } else runStore.pendingDispatches.delete(key);
             render();
         } catch (error) {
             if (controller.signal.aborted) return;
@@ -939,23 +864,9 @@
             if (error?.kind === 'cancelled') return;
             // A fresh accepted run 404 is eventual consistency: keep a bounded
             // transient queued row and retry, never suspend the whole repository.
-            const tracked = state.pendingDispatches.get(key);
-            state.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: tracked?.attempts || 0 });
-            if (!state.runs.has(key) && pinOwned(profileId, repo, token)) {
-                state.runs.set(key, {
-                    profileId,
-                    profileName: owned.profile.name,
-                    repo,
-                    run: {
-                        id: runId,
-                        status: 'queued',
-                        conclusion: null,
-                        name: 'Dispatched workflow',
-                        html_url: htmlUrl,
-                        created_at: new Date().toISOString(),
-                    },
-                });
-            }
+            const tracked = runStore.pendingDispatches.get(key);
+            runStore.pendingDispatches.set(key, { profileId, repo, runId, token, attempts: tracked?.attempts || 0 });
+            if (!runStore.runs.has(key) && pinOwned(profileId, repo, token)) seed();
             render();
         } finally {
             if (state.pinOperations.get(key)?.controller === controller) state.pinOperations.delete(key);
@@ -976,7 +887,7 @@
             }
             if (has(prior)) select.value = prior;
         };
-        const visible = [...state.runs.values()].filter(
+        const visible = [...runStore.runs.values()].filter(
             (item) => $('profile-filter').value === ALL || item.profileId === $('profile-filter').value
         );
         filter(
@@ -1017,8 +928,41 @@
         }
         return entry;
     }
-    function reposFor(profile) {
-        return profile.repos;
+    // Guarded exact-ID poll of one tracked run; returns how many requests it made.
+    async function pollRun(key, tracked, { signal, epoch }, { settle, notFound }) {
+        const { profileId, repo, runId, token } = tracked;
+        const profile = state.profiles.find((item) => item.id === profileId);
+        const entry = profile && state.clients.get(profileId);
+        if (!profile || !entry || entry.token !== token || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(repo)))
+            return 0;
+        const [owner, name] = repo.split('/');
+        try {
+            const metadata = await entry.client.getRun(owner, name, runId, { signal });
+            if (signal.aborted || epoch !== state.epoch || state.clients.get(profileId) !== entry) return 1;
+            const applied = runStore.applyRun({ profileId, profileName: profile.name, repo, run: metadata });
+            if (!applied.downgraded) settle(key, runStore.runs.get(key).run, tracked);
+        } catch (error) {
+            if (error.kind === CANCELLED || signal.aborted || epoch !== state.epoch) return 1;
+            if (error.kind === 'not-found' && notFound) notFound(key, tracked);
+            else if (error.kind === 'permission' || error.kind === 'not-found') entry.suspendedRepos.add(repoKey(repo));
+        }
+        return 1;
+    }
+    function settleRerun(key, run, tracked) {
+        if (!attemptAdvance(tracked.baseAttempt, run.run_attempt)) return;
+        runStore.pendingReruns.delete(key);
+        const detail = runStore.details.get(key);
+        if (detail) resetJobs(detail, run.run_attempt ?? detail.attempt, { refetch: true });
+    }
+    function settleDispatch(key, run, tracked) {
+        if (run.status === COMPLETED) runStore.pendingDispatches.delete(key);
+        else runStore.pendingDispatches.set(key, { ...tracked, attempts: 0 });
+    }
+    // Fresh dispatch IDs 404 while GitHub converges: bounded transient retries without suspending the repository feed.
+    function retryDispatch(key, tracked) {
+        const attempts = (tracked.attempts || 0) + 1;
+        if (attempts > PIN_TRANSIENT_ATTEMPTS) runStore.pendingDispatches.delete(key);
+        else runStore.pendingDispatches.set(key, { ...tracked, attempts });
     }
     async function refreshLatest(signal) {
         const results = new Map();
@@ -1026,40 +970,10 @@
         const cycleEpoch = state.epoch;
         let expectedRequests = 0;
         const latestRuns = [];
-        const mergeIncoming = (profileId, profileName, repo, run) => {
-            const key = runKey(profileId, repo, run);
-            const previous = state.runs.get(key);
-            const details = state.details.get(key);
-            if (previous) {
-                const merged = mergeRun(previous.run, run);
-                if (merged.downgraded) return { key, advanced: false };
-                if (merged.advanced) {
-                    if (details) {
-                        details.jobs = [];
-                        details.total = 0;
-                        details.loaded = false;
-                        details.attempt = merged.run.run_attempt ?? null;
-                        details.stale = false;
-                        details.refreshAfterAttempt = details.expanded;
-                    }
-                    state.runs.set(key, { profileId, profileName, repo, run: merged.run });
-                    return { key, advanced: true };
-                }
-                state.runs.set(key, {
-                    profileId,
-                    profileName: previous.profileName !== profileName ? profileName : previous.profileName,
-                    repo,
-                    run: merged.run,
-                });
-                return { key, advanced: false };
-            }
-            state.runs.set(key, { profileId, profileName, repo, run });
-            return { key, advanced: false };
-        };
         for (const profile of profiles) {
             if (signal.aborted || cycleEpoch !== state.epoch) break;
             const entry = clientFor(profile);
-            for (const repo of reposFor(profile)) {
+            for (const repo of profile.repos) {
                 if (signal.aborted || cycleEpoch !== state.epoch) break;
                 const key = profileKey(profile.id, repo);
                 if (!entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(repo))) continue;
@@ -1069,11 +983,10 @@
                     const value = await entry.client.listRuns(owner, name, { signal });
                     if (signal.aborted || cycleEpoch !== state.epoch || state.clients.get(profile.id) !== entry) continue;
                     for (const run of value.runs) {
-                        mergeIncoming(profile.id, profile.name, repo, run);
+                        runStore.applyRun({ profileId: profile.id, profileName: profile.name, repo, run }, { relabel: true });
                         latestRuns.push(run);
                     }
-                    state.latestLinks.set(key, value.links.next || null);
-                    if (!state.historyStarted.has(key)) state.historyLinks.set(key, value.links.next || null);
+                    if (!runStore.historyStarted.has(key)) runStore.historyLinks.set(key, value.links.next || null);
                     results.set(key, { runs: value.runs });
                 } catch (error) {
                     if (error.kind === CANCELLED || signal.aborted || cycleEpoch !== state.epoch) continue;
@@ -1082,107 +995,35 @@
                 }
             }
         }
-        // Pending reruns track exact-ID metadata independently of expansion/filter; jobs only while visible.
+        // Pending reruns and dispatches track exact-ID metadata independently of expansion/filter; jobs only while visible.
+        const kinds = [
+            { pending: runStore.pendingReruns, policy: { settle: settleRerun } },
+            { pending: runStore.pendingDispatches, policy: { settle: settleDispatch, notFound: retryDispatch } },
+        ];
+        const cycle = { signal, epoch: cycleEpoch };
         if (document.visibilityState === 'visible') {
-            for (const [key, tracked] of [...state.pendingReruns]) {
-                if (signal.aborted || cycleEpoch !== state.epoch) break;
-                const profile = state.profiles.find((item) => item.id === tracked.profileId);
-                const entry = profile && state.clients.get(tracked.profileId);
-                if (
-                    !profile ||
-                    !entry ||
-                    entry.token !== tracked.token ||
-                    !entry.client.canRequest(Date.now()) ||
-                    entry.suspendedRepos.has(repoKey(tracked.repo))
-                )
-                    continue;
-                const [owner, name] = tracked.repo.split('/');
-                try {
-                    expectedRequests++;
-                    const metadata = await entry.client.getRun(owner, name, tracked.runId, { signal });
-                    if (signal.aborted || cycleEpoch !== state.epoch || state.clients.get(tracked.profileId) !== entry) continue;
-                    const live = state.runs.get(key);
-                    const base = live ? mergeRun(live.run, metadata) : { run: metadata, advanced: false, downgraded: false };
-                    if (base.downgraded) continue;
-                    if (live) live.run = base.run;
-                    else
-                        state.runs.set(key, { profileId: tracked.profileId, profileName: profile.name, repo: tracked.repo, run: base.run });
-                    if (attemptAdvance(tracked.baseAttempt, base.run.run_attempt)) {
-                        clearPending(key);
-                        const detail = state.details.get(key);
-                        if (detail) {
-                            detail.jobs = [];
-                            detail.total = 0;
-                            detail.loaded = false;
-                            detail.attempt = base.run.run_attempt ?? detail.attempt;
-                            detail.stale = false;
-                            detail.refreshAfterAttempt = detail.expanded;
-                        }
-                    }
-                } catch (error) {
-                    if (error.kind === CANCELLED || signal.aborted || cycleEpoch !== state.epoch) continue;
-                    if (error.kind === 'permission' || error.kind === 'not-found') entry.suspendedRepos.add(repoKey(tracked.repo));
+            for (const { pending, policy } of kinds)
+                for (const [key, tracked] of [...pending]) {
+                    if (signal.aborted || cycleEpoch !== state.epoch) break;
+                    expectedRequests += await pollRun(key, tracked, cycle, policy);
                 }
-            }
         }
-        // Newly dispatched runs pin their exact ID until a terminal result; never guess newest.
-        if (document.visibilityState === 'visible') {
-            for (const [key, tracked] of [...state.pendingDispatches]) {
-                if (signal.aborted || cycleEpoch !== state.epoch) break;
-                const profile = state.profiles.find((item) => item.id === tracked.profileId);
-                const entry = profile && state.clients.get(tracked.profileId);
-                if (
-                    !profile ||
-                    !entry ||
-                    entry.token !== tracked.token ||
-                    !entry.client.canRequest(Date.now()) ||
-                    entry.suspendedRepos.has(repoKey(tracked.repo))
-                )
-                    continue;
-                const [owner, name] = tracked.repo.split('/');
-                try {
-                    expectedRequests++;
-                    const metadata = await entry.client.getRun(owner, name, tracked.runId, { signal });
-                    if (signal.aborted || cycleEpoch !== state.epoch || state.clients.get(tracked.profileId) !== entry) continue;
-                    const live = state.runs.get(key);
-                    const base = live ? mergeRun(live.run, metadata) : { run: metadata, advanced: false, downgraded: false };
-                    if (base.downgraded) continue;
-                    if (live) live.run = base.run;
-                    else
-                        state.runs.set(key, { profileId: tracked.profileId, profileName: profile.name, repo: tracked.repo, run: base.run });
-                    if (base.run.status === COMPLETED) state.pendingDispatches.delete(key);
-                    else state.pendingDispatches.set(key, { ...tracked, attempts: 0 });
-                } catch (error) {
-                    if (error.kind === CANCELLED || signal.aborted || cycleEpoch !== state.epoch) continue;
-                    // Fresh dispatch IDs 404 while GitHub converges: bounded transient
-                    // retries without suspending the repository feed.
-                    if (error.kind === 'not-found') {
-                        const attempts = (tracked.attempts || 0) + 1;
-                        if (attempts > PIN_TRANSIENT_ATTEMPTS) state.pendingDispatches.delete(key);
-                        else state.pendingDispatches.set(key, { ...tracked, attempts });
-                        continue;
-                    }
-                    if (error.kind === 'permission') entry.suspendedRepos.add(repoKey(tracked.repo));
-                }
-            }
-        }
-        const visibleDetailKeys = [...state.details.entries()]
+        const visibleDetailKeys = [...runStore.details.entries()]
             .filter(
                 ([key, detail]) =>
                     detail.expanded &&
                     detailVisible(key) &&
                     (state.forceDetailsRefresh ||
-                        detail.pending ||
-                        state.pendingReruns.get(key) ||
+                        runStore.pendingReruns.get(key) ||
                         detail.refreshAfterAttempt ||
-                        activeStates.has(state.runs.get(key)?.run.status))
+                        activeStates.has(runStore.runs.get(key)?.run.status))
             )
             .map(([key]) => key);
         let forceRefreshPending = false;
         for (const key of visibleDetailKeys) {
             if (signal.aborted || cycleEpoch !== state.epoch) break;
-            const detail = state.details.get(key),
-                item = state.runs.get(key);
+            const detail = runStore.details.get(key),
+                item = runStore.runs.get(key);
             if (!detail || !item) continue;
             const entry = state.clients.get(item.profileId);
             if (!entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(item.repo))) {
@@ -1206,8 +1047,8 @@
         const active =
             latestRuns.some((run) => activeStates.has(run.status)) ||
             visibleDetailKeys.length > 0 ||
-            state.pendingReruns.size > 0 ||
-            state.pendingDispatches.size > 0;
+            runStore.pendingReruns.size > 0 ||
+            runStore.pendingDispatches.size > 0;
         const nextAt = monitor.nextPollAt(expectedRequests, active, cooldowns);
         return { results, nextAt, continueMonitoring: eligibleNow || cooldowns.length > 0 };
     }
@@ -1349,7 +1190,7 @@
             if (!proposedRepos.repos.length) throw new Error('Add at least one repository.');
             if (!tokenInput.trim() && !targetId) throw new Error('Enter a personal access token.');
             const saved = await runWrite(() =>
-                store.saveProfile({ id: targetId || undefined, name, repos: proposedRepos.repos, rememberToken, tokenInput })
+                settingsStore.saveProfile({ id: targetId || undefined, name, repos: proposedRepos.repos, rememberToken, tokenInput })
             );
             $('token').value = '';
             state.selected = saved.id;
@@ -1389,7 +1230,7 @@
         for (const id of incoming.keys()) if (!previous.has(id)) changed.add(id);
         if (!changed.size && state.profiles.length) {
             state.profiles = profiles;
-            for (const item of state.runs.values()) item.profileName = incoming.get(item.profileId)?.name || item.profileName;
+            for (const item of runStore.runs.values()) item.profileName = incoming.get(item.profileId)?.name || item.profileName;
             render();
             syncProfileUI();
             updateMonitorLabel();
@@ -1397,22 +1238,8 @@
         }
         monitor.stop();
         state.epoch++;
-        for (const op of state.operations)
-            if (changed.has(op.profileId) || op.profileIds?.some((id) => changed.has(id)) || op.profileId === 'pending')
-                op.controller.abort();
-        // Abort only changed-profile detail fetches; unrelated profiles keep credential-owned ops.
-        for (const [key, op] of state.detailOperations)
-            if (changed.has(op.profileId)) {
-                op.controller.abort();
-                state.detailOperations.delete(key);
-                const detail = state.details.get(key);
-                if (detail) detail.loading = false;
-            }
-        for (const [key, op] of state.pinOperations)
-            if (changed.has(op.profileId)) {
-                op.controller.abort();
-                state.pinOperations.delete(key);
-            }
+        // Abort only changed-profile work; unrelated profiles keep credential-owned ops.
+        abortOperations((op) => changed.has(op.profileId) || op.profileIds?.some((id) => changed.has(id)) || op.profileId === 'pending');
         for (const id of changed) {
             const old = previous.get(id),
                 next = incoming.get(id);
@@ -1423,18 +1250,7 @@
                 const client = entry?.client || new CimApi.GitHubClient();
                 if (!entry) client.reset(next.token);
                 state.clients.set(id, { client, token: next.token, repos: new Set(next.repos.map(repoKey)), suspendedRepos: new Set() });
-                for (const key of [...state.runs.keys()]) if (key.startsWith(`${id}${KEY_SEPARATOR}`)) state.runs.delete(key);
-                for (const map of [state.errors, state.latestLinks, state.historyLinks])
-                    for (const key of [...map.keys()]) if (key.startsWith(`${id}${KEY_SEPARATOR}`)) map.delete(key);
-                for (const key of [...state.historyStarted]) if (key.startsWith(`${id}${KEY_SEPARATOR}`)) state.historyStarted.delete(key);
-                for (const key of [...state.details.keys()]) if (key.startsWith(`${id}${KEY_SEPARATOR}`)) state.details.delete(key);
-                // Stale token-tracked reruns never poll again, so drop all of this profile's pending.
-                for (const key of [...state.pendingReruns.keys()])
-                    if (key.startsWith(`${id}${KEY_SEPARATOR}`)) state.pendingReruns.delete(key);
-                for (const key of [...state.pendingCancels.keys()])
-                    if (key.startsWith(`${id}${KEY_SEPARATOR}`)) state.pendingCancels.delete(key);
-                for (const key of [...state.pendingDispatches.keys()])
-                    if (key.startsWith(`${id}${KEY_SEPARATOR}`)) state.pendingDispatches.delete(key);
+                runStore.dropProfile(id);
             } else if (entry) {
                 const oldRepos = new Set(old.repos.map(repoKey));
                 const newRepos = new Set(next.repos.map(repoKey));
@@ -1442,54 +1258,11 @@
                     if (oldRepos.has(repo) !== newRepos.has(repo)) {
                         entry.client.forgetRuns(repo);
                         entry.suspendedRepos.delete(repo);
-                        for (const key of [...state.runs.keys()])
-                            if (key.startsWith(`${id}${KEY_SEPARATOR}${repo}${KEY_SEPARATOR}`)) state.runs.delete(key);
-                        for (const key of [...state.details.keys()])
-                            if (key.startsWith(`${id}${KEY_SEPARATOR}${repo}${KEY_SEPARATOR}`)) state.details.delete(key);
-                        state.errors.delete(`${id}${KEY_SEPARATOR}${repo}`);
-                        state.latestLinks.delete(`${id}${KEY_SEPARATOR}${repo}`);
-                        state.historyLinks.delete(`${id}${KEY_SEPARATOR}${repo}`);
-                        state.historyStarted.delete(`${id}${KEY_SEPARATOR}${repo}`);
                     }
                 entry.repos = new Set(next.repos.map(repoKey));
             }
-            for (const key of [...state.runs.keys()])
-                if (
-                    key.startsWith(`${id}${KEY_SEPARATOR}`) &&
-                    (!next || !next.repos.some((repo) => key.startsWith(`${profileKey(id, repo)}${KEY_SEPARATOR}`)))
-                )
-                    state.runs.delete(key);
-            for (const key of [...state.details.keys()])
-                if (
-                    key.startsWith(`${id}${KEY_SEPARATOR}`) &&
-                    (!next || !next.repos.some((repo) => key.startsWith(`${profileKey(id, repo)}${KEY_SEPARATOR}`)))
-                )
-                    state.details.delete(key);
-            for (const key of [...state.pendingReruns.keys()])
-                if (
-                    key.startsWith(`${id}${KEY_SEPARATOR}`) &&
-                    (!next || !next.repos.some((repo) => key.startsWith(`${profileKey(id, repo)}${KEY_SEPARATOR}`)))
-                )
-                    state.pendingReruns.delete(key);
-            for (const key of [...state.pendingCancels.keys()])
-                if (
-                    key.startsWith(`${id}${KEY_SEPARATOR}`) &&
-                    (!next || !next.repos.some((repo) => key.startsWith(`${profileKey(id, repo)}${KEY_SEPARATOR}`)))
-                )
-                    state.pendingCancels.delete(key);
-            for (const key of [...state.pendingDispatches.keys()])
-                if (
-                    key.startsWith(`${id}${KEY_SEPARATOR}`) &&
-                    (!next || !next.repos.some((repo) => key.startsWith(`${profileKey(id, repo)}${KEY_SEPARATOR}`)))
-                )
-                    state.pendingDispatches.delete(key);
-            for (const map of [state.errors, state.latestLinks, state.historyLinks])
-                for (const key of [...map.keys()])
-                    if (key.startsWith(`${id}${KEY_SEPARATOR}`) && (!next || !next.repos.some((repo) => key === profileKey(id, repo))))
-                        map.delete(key);
-            for (const key of [...state.historyStarted])
-                if (key.startsWith(`${id}${KEY_SEPARATOR}`) && (!next || !next.repos.some((repo) => key === profileKey(id, repo))))
-                    state.historyStarted.delete(key);
+            if (next) runStore.keepRepos(id, next.repos);
+            else runStore.dropProfile(id);
         }
         state.profiles = profiles;
         if (!incoming.has(state.selected)) state.selected = profiles[0]?.id || ALL;
@@ -1509,27 +1282,25 @@
         if (!state.initialLoading && (document.visibilityState === 'visible' || !currentProfiles().length)) dropPendingFilters();
         if (currentProfiles().length) void monitor.start();
     }
-    const loadSettings = CimSettings.createSnapshotLoader(() => store.load(), applySettings);
+    const loadSettings = CimSettings.createSnapshotLoader(() => settingsStore.load(), applySettings);
     async function loadOlder() {
         if (state.loading) return;
         state.loading = true;
         render();
         const selected = $('profile-filter').value;
-        const targets = [...state.historyLinks.entries()].filter(
-            ([key, url]) => url && (selected === ALL || key.startsWith(`${selected}${KEY_SEPARATOR}`))
-        );
+        const targets = runStore.historyTargets(selected === ALL ? null : selected);
         const errors = [];
         const controller = new AbortController();
         const op = {
             profileId: selected === ALL ? '*' : selected,
-            profileIds: targets.map(([key]) => key.split(KEY_SEPARATOR)[0]),
+            profileIds: targets.map(([key]) => parseKey(key).profileId),
             controller,
         };
         state.operations.add(op);
         try {
             for (const [key, url] of targets) {
                 if (controller.signal.aborted || document.visibilityState !== 'visible') break;
-                const [id, lowerRepo] = key.split(KEY_SEPARATOR);
+                const { profileId: id, repo: lowerRepo } = parseKey(key);
                 const profile = state.profiles.find((item) => item.id === id);
                 const entry = state.clients.get(id);
                 // Map keys are lowercased; requests and run items use the profile's spelling.
@@ -1539,26 +1310,10 @@
                 try {
                     const value = await entry.client.listRuns(owner, name, { url, signal: controller.signal });
                     if (controller.signal.aborted || state.clients.get(id) !== entry || entry.token !== profile.token) continue;
-                    for (const run of value.runs) {
-                        const runId = runKey(id, repo, run),
-                            previous = state.runs.get(runId),
-                            details = state.details.get(runId);
-                        if (previous) {
-                            const merged = mergeRun(previous.run, run);
-                            if (merged.downgraded) continue;
-                            if (merged.advanced && details) {
-                                details.jobs = [];
-                                details.total = 0;
-                                details.loaded = false;
-                                details.attempt = merged.run.run_attempt ?? null;
-                                details.stale = false;
-                                details.refreshAfterAttempt = details.expanded;
-                            }
-                            state.runs.set(runId, { profileId: id, profileName: profile.name, repo, run: merged.run });
-                        } else state.runs.set(runId, { profileId: id, profileName: profile.name, repo, run });
-                    }
-                    state.historyLinks.set(key, value.links.next || null);
-                    state.historyStarted.add(key);
+                    for (const run of value.runs)
+                        runStore.applyRun({ profileId: id, profileName: profile.name, repo, run }, { relabel: true });
+                    runStore.historyLinks.set(key, value.links.next || null);
+                    runStore.historyStarted.add(key);
                 } catch (error) {
                     if (error.kind === CANCELLED) break;
                     if (error.kind === 'permission' || error.kind === 'not-found') entry.suspendedRepos.add(repoKey(repo));
@@ -1580,7 +1335,7 @@
         setEditorBusy(true);
         const keepOpen = $('settings-dialog').open;
         try {
-            await runWrite(() => store.deleteProfile(targetId));
+            await runWrite(() => settingsStore.deleteProfile(targetId));
             $('token').value = '';
             state.editingId = state.profiles.some((item) => item.id === state.selected) ? state.selected : null;
             if (keepOpen) openSettings();
@@ -1600,7 +1355,7 @@
         setEditorBusy(true);
         const keepOpen = $('settings-dialog').open;
         try {
-            await runWrite(() => store.forgetToken(targetId));
+            await runWrite(() => settingsStore.forgetToken(targetId));
             $('token').value = '';
             $('remember').checked = false;
             state.editingId = targetId;
@@ -1684,15 +1439,7 @@
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
             monitor.pause();
-            for (const op of state.operations) op.controller.abort();
-            for (const [key, op] of state.detailOperations) {
-                op.controller.abort();
-                const detail = state.details.get(key);
-                if (detail) detail.loading = false;
-            }
-            state.detailOperations.clear();
-            for (const [, op] of state.pinOperations) op.controller.abort();
-            state.pinOperations.clear();
+            abortOperations();
             try {
                 state.dispatchController?.handleHidden();
             } catch {
@@ -1704,15 +1451,7 @@
     });
     window.addEventListener('pagehide', () => {
         monitor.stop();
-        for (const op of state.operations) op.controller.abort();
-        for (const [key, op] of state.detailOperations) {
-            op.controller.abort();
-            const detail = state.details.get(key);
-            if (detail) detail.loading = false;
-        }
-        state.detailOperations.clear();
-        for (const [, op] of state.pinOperations) op.controller.abort();
-        state.pinOperations.clear();
+        abortOperations();
         try {
             state.dispatchController?.handleHidden();
         } catch {
