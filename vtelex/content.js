@@ -86,6 +86,7 @@
         if (PAD) {
             enabled = !enabled;
             toast(enabled);
+            globalThis.vtelexOnMode?.(enabled);
             return;
         }
         chrome.storage.local.get(SITES, (r) => {
