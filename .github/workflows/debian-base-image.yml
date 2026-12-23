@@ -16,20 +16,16 @@ on:
   schedule:
     - cron: '0 0 * * 0'
 
-env:
-  REGISTRY: docker.io
-  VERSION: ${{inputs.version || '13'}}
-  IMAGE_NAME: debian-base
-
 jobs:
   build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Build Debian ${{env.VERSION}} image base
-        run: podman build --no-cache --build-arg VERSION=${{env.VERSION}} -f containers/Containerfile-${{env.IMAGE_NAME}} -t ${{env.IMAGE_NAME}}:${{env.VERSION}}
-
-      - name: Push ${{env.IMAGE_NAME}} image to ${{env.REGISTRY}}
-        run: podman push --quiet --creds ${{secrets.DOCKER_IO_USERNAME}}:${{secrets.DOCKER_IO_TOKEN}} ${{env.IMAGE_NAME}}:${{env.VERSION}} docker://docker.io/nqminhuit/${{env.IMAGE_NAME}}:${{env.VERSION}}
+    uses: ./.github/workflows/build-and-push-container.yml
+    with:
+      name: debian-base
+      version: ${{ inputs.version || '13' }}
+      containerfile: Containerfile-base
+      extra_build_args: >-
+        --no-cache --build-arg OS=debian
+        --build-arg GCC_VERSION=${{ inputs.version == '12' && '12' || '14' }}
+    secrets:
+      DOCKER_IO_USERNAME: ${{ secrets.DOCKER_IO_USERNAME }}
+      DOCKER_IO_TOKEN: ${{ secrets.DOCKER_IO_TOKEN }}
