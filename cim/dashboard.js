@@ -644,6 +644,7 @@
             }
             if (detail.permissionDenied && !hasPending) return requests;
             const expectedAttempt = detail.attempt;
+            const fetchingActive = activeStates.has(runStore.runs.get(key).run.status);
             const pages = new Set(),
                 jobs = new Map();
             let url = null,
@@ -669,12 +670,16 @@
             detail.loaded = true;
             detail.stale = false;
             detail.error = '';
-            detail.refreshAfterAttempt = false;
+            // A run that finished during this fetch still needs its final jobs.
+            detail.refreshAfterAttempt = fetchingActive && !activeStates.has(runStore.runs.get(key).run.status);
             if (hasPending && attemptAdvance(pendingAttempt, detail.attempt)) runStore.pendingReruns.delete(key);
         } catch (error) {
             if (current() && error.kind !== CANCELLED) {
                 detail.error = error.message || 'Could not load run details.';
-                if (error.kind === 'permission' || error.kind === 'not-found') detail.permissionDenied = true;
+                if (error.kind === 'permission' || error.kind === 'not-found') {
+                    detail.permissionDenied = true;
+                    detail.refreshAfterAttempt = false;
+                }
             }
         } finally {
             if (state.detailOperations.get(key) === op) {
@@ -801,6 +806,7 @@
         }
     }
     const PIN_TRANSIENT_ATTEMPTS = 30;
+    const DROPPED_RUNS_PER_CYCLE = 5;
 
     function pinOwned(profileId, repo, token) {
         const profile = state.profiles.find((item) => item.id === profileId);
@@ -966,12 +972,49 @@
         if (attempts > PIN_TRANSIENT_ATTEMPTS) runStore.pendingDispatches.delete(key);
         else runStore.pendingDispatches.set(key, { ...tracked, attempts });
     }
+    // Active runs that fell off their repository's latest list and that nothing else in the cycle polls.
+    function droppedRuns(listedRepos, listedRuns) {
+        const unlisted = ([key, { profileId, repo, run }]) =>
+            activeStates.has(run.status) &&
+            listedRepos.has(profileKey(profileId, repo)) &&
+            !listedRuns.has(key) &&
+            !runStore.pendingReruns.has(key) &&
+            !runStore.pendingDispatches.has(key) &&
+            !(runStore.details.get(key)?.expanded && detailVisible(key));
+        return [...runStore.runs]
+            .filter(unlisted)
+            .map(([key]) => key)
+            .sort(
+                (a, b) =>
+                    Number(runStore.pendingCancels.has(b)) - Number(runStore.pendingCancels.has(a)) ||
+                    (runStore.checkedAt.get(a) || 0) - (runStore.checkedAt.get(b) || 0)
+            );
+    }
+    // Returns how many requests it made; a 404 means the run is gone.
+    async function pollDroppedRuns(keys, cycle) {
+        const policy = { settle: () => {}, notFound: (key) => runStore.removeRun(key) };
+        let requests = 0;
+        for (const key of keys) {
+            if (requests === DROPPED_RUNS_PER_CYCLE || cycle.signal.aborted || cycle.epoch !== state.epoch) break;
+            const item = runStore.runs.get(key);
+            if (!item) continue;
+            const { profileId, repo, run } = item;
+            const tracked = { profileId, repo, runId: run.id, token: state.clients.get(profileId)?.token };
+            const made = await pollRun(key, tracked, cycle, policy);
+            if (made && runStore.runs.has(key)) runStore.checkedAt.set(key, Date.now());
+            requests += made;
+        }
+        return requests;
+    }
     async function refreshLatest(signal) {
         const results = new Map();
         const profiles = currentProfiles();
         const cycleEpoch = state.epoch;
         let expectedRequests = 0;
         const latestRuns = [];
+        const listedRepos = new Set();
+        const listedRuns = new Set();
+        let dropped = [];
         for (const profile of profiles) {
             if (signal.aborted || cycleEpoch !== state.epoch) break;
             const entry = clientFor(profile);
@@ -984,8 +1027,13 @@
                 try {
                     const value = await entry.client.listRuns(owner, name, { signal });
                     if (signal.aborted || cycleEpoch !== state.epoch || state.clients.get(profile.id) !== entry) continue;
+                    listedRepos.add(key);
                     for (const run of value.runs) {
-                        runStore.applyRun({ profileId: profile.id, profileName: profile.name, repo, run }, { relabel: true });
+                        const applied = runStore.applyRun(
+                            { profileId: profile.id, profileName: profile.name, repo, run },
+                            { relabel: true }
+                        );
+                        listedRuns.add(applied.key);
                         latestRuns.push(run);
                     }
                     if (!runStore.historyStarted.has(key)) runStore.historyLinks.set(key, value.links.next || null);
@@ -1004,11 +1052,13 @@
         ];
         const cycle = { signal, epoch: cycleEpoch };
         if (document.visibilityState === 'visible') {
+            dropped = droppedRuns(listedRepos, listedRuns);
             for (const { pending, policy } of kinds)
                 for (const [key, tracked] of [...pending]) {
                     if (signal.aborted || cycleEpoch !== state.epoch) break;
                     expectedRequests += await pollRun(key, tracked, cycle, policy);
                 }
+            expectedRequests += await pollDroppedRuns(dropped, cycle);
         }
         const visibleDetailKeys = [...runStore.details.entries()]
             .filter(
@@ -1048,6 +1098,7 @@
             .map((client) => client.retryAt);
         const active =
             latestRuns.some((run) => activeStates.has(run.status)) ||
+            dropped.some((key) => activeStates.has(runStore.runs.get(key)?.run.status)) ||
             visibleDetailKeys.length > 0 ||
             runStore.pendingReruns.size > 0 ||
             runStore.pendingDispatches.size > 0;

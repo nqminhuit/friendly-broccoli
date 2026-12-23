@@ -32,6 +32,8 @@
             this.pendingReruns = new Map();
             this.pendingCancels = new Map();
             this.pendingDispatches = new Map();
+            // When a run missing from the latest list was last fetched by ID.
+            this.checkedAt = new Map();
             // Keyed by profileKey.
             this.errors = new Map();
             this.historyLinks = new Map();
@@ -68,8 +70,14 @@
             if (!ACTIVE_RUN_STATUSES.has(item.run.status)) this.pendingCancels.delete(key);
             const detail = this.details.get(key);
             if (detail && advanced) resetJobs(detail, item.run.run_attempt ?? null, { keepStale: loadingJobs, refetch: !loadingJobs });
-            if (detail?.expanded && finished) detail.refreshAfterAttempt = true;
+            // The last jobs fetched were from the active run; a denied fetch is not retried.
+            if (detail?.expanded && finished && !detail.permissionDenied) detail.refreshAfterAttempt = true;
             return { key, advanced, downgraded: false, finished };
+        }
+
+        removeRun(key) {
+            for (const map of [this.runs, this.details, this.pendingReruns, this.pendingCancels, this.pendingDispatches, this.checkedAt])
+                map.delete(key);
         }
 
         dropProfile(profileId) {
@@ -85,6 +93,7 @@
                 this.pendingReruns,
                 this.pendingCancels,
                 this.pendingDispatches,
+                this.checkedAt,
                 this.errors,
                 this.historyLinks,
                 this.historyStarted,
