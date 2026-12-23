@@ -276,6 +276,68 @@ select:focus-visible,
 .repo-errors {
     margin: 10px 0;
 }
+/* Above the status menu, and visible wherever the page is scrolled. */
+.notices {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: grid;
+    gap: 6px;
+    max-height: 40vh;
+    overflow-y: auto;
+}
+.notices:not(:empty) {
+    padding: 4px 0;
+    margin-bottom: 8px;
+}
+.notice,
+.token-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 8px 14px;
+    background: var(--surface);
+}
+.notice.error {
+    border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+    color: var(--danger);
+}
+.notice.warning,
+.token-line {
+    border-color: color-mix(in srgb, var(--warn) 60%, var(--line));
+}
+.notice a {
+    color: var(--accent);
+    font-weight: 650;
+}
+.notice-text,
+.token-line span {
+    flex: 1 1 220px;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.token-line {
+    margin-bottom: 8px;
+}
+.history-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    column-gap: 16px;
+    margin: 13px 2px;
+}
+.history-row .history-note {
+    margin: 0;
+}
+.rerun-error {
+    color: var(--danger);
+    font-size: 12px;
+}
 .run-title {
     font-weight: 700;
     overflow-wrap: anywhere;

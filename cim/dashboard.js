@@ -22,6 +22,18 @@
     const RERUN_PENDING = 'Rerun requested—waiting for new attempt.';
     const RERUN_UNCERTAIN = 'Request may have been accepted; check GitHub before retrying.';
     const CANCEL_REQUESTED = 'Cancel requested';
+    const CANCEL_REQUESTED_HELP = `${CANCEL_REQUESTED}: GitHub has the request; the run stops after its if: always() steps finish.`;
+    const PAUSED_REPO = 'Paused; press Refresh to retry.';
+    const PAUSED_DETAILS = 'This repository is paused after an access error. Press Refresh to retry.';
+    const WARNING = 'warning';
+    const STORAGE_NOTICE = 'storage';
+    const OLDER_NOTICE = 'older';
+    const NEW_RUN_NOTICE = 'new-run';
+    const REFRESH_LABEL = 'Refresh';
+    const REFRESHING_LABEL = 'Refreshing…';
+    const REDRAW_DELAY_MS = 50;
+    const SEARCH_DELAY_MS = 150;
+    const DATE_FORMAT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
     const { isAttemptAdvance: attemptAdvance, rerunBlockReason, canCancel } = globalThis.CimRunState;
     const { repoKey, profileKey, runKey, parseKey, resetJobs } = globalThis.CimRunStore;
     const { ACTIVE_RUN_STATUSES: activeStates, safeGitHubUrl } = globalThis.CimGitHubRules;
@@ -36,6 +48,7 @@
         initialLoading: false,
         epoch: 0,
         dispatchController: null,
+        updatedAt: 0,
     };
     const pageVisible = () => document.visibilityState === 'visible';
     const isAccessError = (error) => error.kind === PERMISSION || error.kind === NOT_FOUND;
@@ -46,10 +59,7 @@
             if (error) setFeedback(`${error.message} Previous successful results are kept.`, ERROR);
             else {
                 setFeedback('', '');
-                for (const [key, item] of result.results) {
-                    if (item.error && item.error.kind !== CANCELLED) runStore.errors.set(key, item.error.message);
-                    else if (!item.error) runStore.errors.delete(key);
-                }
+                if (result.listed) state.updatedAt = Date.now();
                 update();
             }
             dropPendingFilters();
@@ -58,11 +68,46 @@
         isVisible: pageVisible,
     });
 
+    // Redraws a node only when what it shows changes, so live regions stay quiet and open dropdowns stay put.
+    const drawn = new WeakMap();
+    function drawOnChange(node, value, draw) {
+        const signature = JSON.stringify(value);
+        if (drawn.get(node) === signature) return;
+        drawn.set(node, signature);
+        draw();
+    }
+    function setText(node, value) {
+        if (node.textContent !== value) node.textContent = value;
+    }
+    // Poll results only; anything about a user's action goes to notify().
     function setFeedback(message, kind = '') {
         const target = $('feedback');
-        target.textContent = message;
+        setText(target, message);
         target.className = `feedback ${kind}`;
         target.hidden = !message;
+    }
+    // One notice per target; it stays until dismissed or replaced.
+    const notices = new Map();
+    function clearNotice(target) {
+        notices.get(target)?.remove();
+        notices.delete(target);
+    }
+    function notify(target, message, { kind = ERROR, url = '' } = {}) {
+        clearNotice(target);
+        const node = document.createElement('div');
+        node.className = `notice ${kind}`;
+        node.setAttribute('role', kind === ERROR ? 'alert' : 'status');
+        text(node, 'span', message, 'notice-text');
+        const href = safeGitHubUrl(url);
+        if (href) node.append(externalLink(href, 'Open on GitHub ↗'));
+        const dismiss = actionButton(QUIET_BUTTON, 'Dismiss', () => {
+            const next = node.nextElementSibling || node.previousElementSibling;
+            clearNotice(target);
+            (next?.querySelector('button') || $('refresh')).focus({ preventScroll: true });
+        });
+        node.append(dismiss);
+        notices.set(target, node);
+        $('notices').append(node);
     }
     const MONITOR_OK = 'Monitoring while open';
     // Healthy state shows only a dot (text kept for title and screen readers); actionable states keep visible text.
@@ -80,7 +125,7 @@
         else element.removeAttribute('title');
     }
     function reportStorageError(message) {
-        setFeedback(message, ERROR);
+        notify(STORAGE_NOTICE, message);
         setMonitorLabel('Settings storage error', false);
     }
     function currentProfiles() {
@@ -184,9 +229,7 @@
     function dateLabel(value) {
         if (!value) return 'Time unavailable';
         const date = new Date(value);
-        return Number.isNaN(date.valueOf())
-            ? 'Time unavailable'
-            : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+        return Number.isNaN(date.valueOf()) ? 'Time unavailable' : DATE_FORMAT.format(date);
     }
     function durationLabel(run) {
         if (!run.run_started_at || !run.updated_at) return '';
@@ -202,6 +245,22 @@
         if (className) node.className = className;
         parent.append(node);
         return node;
+    }
+    function externalLink(href, label) {
+        const link = document.createElement('a');
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = label;
+        return link;
+    }
+    function actionButton(className, label, onClick) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = className;
+        button.textContent = label;
+        button.addEventListener('click', onClick);
+        return button;
     }
     const ROW_CONTROLS =
         'a, button, input, select, textarea, summary, label, [role="button"], [role="link"], [tabindex], [contenteditable]:not([contenteditable="false"])';
@@ -257,147 +316,321 @@
         restorePendingFilters();
         reconcileDetails(render());
     }
+    let redrawTimer = null;
+    // Coalesces the redraws of results that arrive close together.
+    function scheduleUpdate() {
+        if (redrawTimer !== null) return;
+        redrawTimer = setTimeout(() => {
+            redrawTimer = null;
+            update();
+        }, REDRAW_DELAY_MS);
+    }
+    function profileName(id) {
+        return state.profiles.find((profile) => profile.id === id)?.name;
+    }
+    function drawSummary(entries) {
+        const active = entries.filter(([, item]) => activeStates.has(item.run.status)).length;
+        const counts = [
+            [entries.length, 'loaded runs'],
+            [active, 'active'],
+        ];
+        drawOnChange($('summary'), counts, () => {
+            $('summary').replaceChildren();
+            for (const [number, label] of counts) {
+                const item = document.createElement('span');
+                const strong = text(item, 'strong', String(number));
+                strong.setAttribute('aria-label', `${number} ${label}`);
+                item.append(document.createTextNode(label));
+                $('summary').append(item);
+            }
+        });
+    }
+    function drawHistoryNote() {
+        const counts = currentProfiles().flatMap((profile) =>
+            profile.repos.map((repo) => `${profile.name} · ${repo}: ${runStore.countFor(profile.id, repo)} loaded`)
+        );
+        const help = '. Latest 30 per repository load first; use Load older runs to browse further.';
+        setText($('history-note'), counts.length ? counts.join(' · ') + help : '');
+        const at = state.updatedAt ? new Date(state.updatedAt) : null;
+        setText($('updated-at'), at ? `Updated ${at.toLocaleTimeString()}` : '');
+    }
+    function drawRepoErrors() {
+        const messages = state.profiles.flatMap((profile) =>
+            profile.repos.flatMap((repo) => {
+                const message = runStore.errors.get(profileKey(profile.id, repo));
+                if (!message) return [];
+                const paused = state.clients.get(profile.id)?.suspendedRepos.has(repoKey(repo));
+                return [`${profile.name} · ${repo}: ${message}${paused ? ` ${PAUSED_REPO}` : ''}`];
+            })
+        );
+        const errors = $('repo-errors');
+        drawOnChange(errors, messages, () => {
+            errors.replaceChildren();
+            for (const message of messages) text(errors, 'div', message, 'repo-error');
+        });
+    }
+    function drawTokenNeeded() {
+        const missing = state.profiles.filter((profile) => !profile.token).map(({ id, name }) => [id, name]);
+        const box = $('token-needed');
+        drawOnChange(box, missing, () => {
+            box.replaceChildren();
+            for (const [id, name] of missing) {
+                const line = document.createElement('div');
+                line.className = 'token-line';
+                text(line, 'span', `${name}: token needed`);
+                line.append(actionButton(QUIET_BUTTON, 'Open Settings', () => settingsDialog.open(id)));
+                box.append(line);
+            }
+        });
+    }
+    function describeFilters(filters) {
+        const parts = [];
+        if (state.profileFilter !== ALL) parts.push(`profile ${profileName(state.profileFilter)}`);
+        for (const [label, value] of [
+            ['repository', filters.repo],
+            ['workflow', filters.workflow],
+            ['branch', filters.branch],
+        ])
+            if (value !== ALL) parts.push(`${label} ${value}`);
+        const { mode, checked, labels } = filters.status;
+        if (checked.size) parts.push(`${mode === HIDE ? 'hiding' : 'showing only'} status ${labels.join(', ')}`);
+        if (filters.search) parts.push(`search “${$('search').value.trim()}”`);
+        return parts.join(' · ');
+    }
+    function clearFilters() {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+        for (const key of Object.keys(pendingFilters)) delete pendingFilters[key];
+        $('search').value = '';
+        state.profileFilter = ALL;
+        for (const [key, id] of Object.entries(FILTER_SELECTS)) if (key !== 'profile') $(id).value = ALL;
+        for (const input of document.querySelectorAll('#status-menu input[type=checkbox]')) input.checked = false;
+        document.querySelector(`#status-menu input[name=status-mode][value=${SHOW}]`).checked = true;
+        updateStatusMenu();
+        update();
+        saveFilters();
+        $('search').focus();
+    }
+    // Cards are kept by run key and rebuilt only when what they show changes.
+    const cards = new Map();
+    const objectIds = new WeakMap();
+    let lastObjectId = 0;
+    // Handlers close over the store item and detail, so a replaced object means a new card.
+    function objectId(object) {
+        if (!object) return 0;
+        if (!objectIds.has(object)) objectIds.set(object, ++lastObjectId);
+        return objectIds.get(object);
+    }
+    function cardSignature(key, item) {
+        const { run } = item;
+        const now = Date.now();
+        const detail = runStore.details.get(key);
+        const pending = runStore.pendingReruns.get(key);
+        const cancel = runStore.pendingCancels.get(key);
+        const values = [
+            objectId(item),
+            objectId(detail),
+            item.profileName,
+            item.repo,
+            run.status,
+            run.conclusion,
+            run.display_title,
+            run.name,
+            run.head_branch,
+            run.run_number,
+            run.created_at,
+            run.html_url,
+            pending && [pending.ambiguous, pending.message],
+            cancel && [cancel.inFlight, canCancel(run, cancel, now)],
+        ];
+        if (detail?.expanded)
+            values.push(
+                run.event,
+                run.actor?.login,
+                run.run_attempt,
+                run.updated_at,
+                durationLabel(run),
+                detail.loading,
+                detail.loaded,
+                detail.stale,
+                detail.error,
+                detail.rerunError,
+                detail.rerunBusy,
+                detail.total,
+                detail.jobs,
+                [false, true].map((failedOnly) => rerunBlockReason(run, { failedOnly, jobs: detail.jobs, now }))
+            );
+        return JSON.stringify(values);
+    }
+    function holdsSelection(node) {
+        const selection = window.getSelection();
+        return Boolean(node.isConnected && selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(node));
+    }
+    // Cards left stale because the user has text selected in them.
+    let deferredCards = [];
+    let pointerDown = false;
+    function catchUp() {
+        // Replacing a card under a pressed pointer would swallow the click or the new selection.
+        if (!pointerDown && deferredCards.length && !deferredCards.some(holdsSelection)) update();
+    }
+    function watchSelection(deferred) {
+        deferredCards = deferred;
+        if (deferred.length) document.addEventListener('selectionchange', catchUp);
+        else document.removeEventListener('selectionchange', catchUp);
+    }
+    // The user's own action redraws its card even with text selected in it.
+    function releaseCard(key) {
+        const cached = cards.get(key);
+        if (cached) cached.released = true;
+    }
+    function cardFor(key, item, deferred) {
+        const signature = cardSignature(key, item);
+        const cached = cards.get(key);
+        if (cached?.signature === signature) {
+            cached.released = false;
+            return cached.node;
+        }
+        if (cached && !cached.released && holdsSelection(cached.node)) {
+            deferred.push(cached.node);
+            return cached.node;
+        }
+        const node = buildCard(key, item);
+        cards.set(key, { node, signature });
+        return node;
+    }
+    // Moves only what is out of place: moving a node drops its focus and selection.
+    function placeNodes(parent, nodes) {
+        const wanted = new Set(nodes);
+        for (const child of [...parent.children]) if (!wanted.has(child)) child.remove();
+        nodes.forEach((node, index) => {
+            if (parent.children[index] !== node) parent.insertBefore(node, parent.children[index] || null);
+        });
+    }
+    const loadingNote = document.createElement('div');
+    loadingNote.className = 'history-note';
+    loadingNote.textContent = 'Loading workflow runs…';
     // Draws the dashboard and returns the keys of the runs on screen.
     function render() {
         const list = $('run-list');
-        const focusKey = document.activeElement?.dataset?.focusKey;
-        const profiles = currentProfiles();
-        $('setup-empty').hidden = profiles.length > 0;
-        $('dashboard-content').hidden = profiles.length === 0;
+        const focused = document.activeElement;
+        const focusKey = focused?.dataset?.focusKey;
+        $('setup-empty').hidden = state.profiles.length > 0;
+        $('dashboard-content').hidden = state.profiles.length === 0;
         drawFilterOptions();
         const chosen = state.profileFilter;
+        const order = new Map(state.profiles.map((profile, index) => [profile.id, index]));
         const entries = [...runStore.runs.entries()]
             .filter(([, item]) => chosen === ALL || item.profileId === chosen)
             .sort(
                 (a, b) =>
                     Date.parse(b[1].run.created_at || '') - Date.parse(a[1].run.created_at || '') ||
-                    String(a[1].run.id).localeCompare(String(b[1].run.id))
+                    String(a[1].run.id).localeCompare(String(b[1].run.id)) ||
+                    order.get(a[1].profileId) - order.get(b[1].profileId)
             );
-        const active = entries.filter(([, item]) => activeStates.has(item.run.status)).length;
-        $('summary').replaceChildren();
-        for (const [number, label] of [
-            [entries.length, 'loaded runs'],
-            [active, 'active'],
-        ]) {
-            const item = document.createElement('span');
-            const strong = text(item, 'strong', String(number));
-            strong.setAttribute('aria-label', `${number} ${label}`);
-            item.append(document.createTextNode(label));
-            $('summary').append(item);
-        }
-        $('history-note').textContent =
-            profiles
-                .flatMap((profile) =>
-                    profile.repos.map((repo) => `${profile.name} · ${repo}: ${runStore.countFor(profile.id, repo)} loaded`)
-                )
-                .join(' · ') + '. Latest 30 per repository load first; use Load older runs to browse further.';
-        const errors = $('repo-errors');
-        errors.replaceChildren();
-        for (const [key, message] of runStore.errors) {
-            const { profileId, repo } = parseKey(key);
-            const profile = state.profiles.find((item) => item.id === profileId);
-            if (profile) text(errors, 'div', `${profile.name} · ${repo}: ${message}`, 'repo-error');
-        }
+        drawSummary(entries);
+        drawTokenNeeded();
+        drawHistoryNote();
+        drawRepoErrors();
         const filters = readFilters();
-        list.replaceChildren();
-        if (!entries.length && state.initialLoading) text(list, 'div', 'Loading workflow runs…', 'history-note');
         const shown = entries.filter(([, item]) => matchesFilters(item, filters));
-        for (const [key, item] of shown) {
-            const { run, repo, profileName } = item;
-            const status = statusOf(run);
-            const card = document.createElement('article');
-            card.className = 'run-card';
-            const titleValue = run.display_title || run.name || WORKFLOW_RUN;
-            const statusNode = document.createElement('div');
-            statusNode.className = `run-status status-${status.kind}`;
-            const icon = document.createElement('span');
-            icon.className = 'status-icon';
-            icon.setAttribute('aria-hidden', 'true');
-            statusNode.append(icon);
-            text(statusNode, 'span', status.label, 'run-status-label');
-            const identity = document.createElement('div');
-            identity.className = 'run-identity';
-            text(identity, 'span', profileName, 'profile-badge').title = profileName;
-            text(identity, 'span', repo, 'run-repo').title = repo;
-            const title = text(card, 'button', titleValue, 'run-title run-toggle');
-            title.type = 'button';
-            title.title = titleValue;
-            const branchValue = run.head_branch || 'Branch unavailable';
-            const branch = text(card, 'div', branchValue, 'run-branch');
-            branch.title = branchValue;
-            const runNumber = text(card, 'div', `#${run.run_number ?? '—'}`, 'run-number');
-            const timeValue = dateLabel(run.created_at);
-            const time = text(card, 'time', timeValue, 'run-time');
-            time.dateTime = run.created_at || '';
-            time.title = run.created_at
-                ? `${run.created_at}${Number.isNaN(Date.parse(run.created_at)) ? ' (invalid timestamp)' : ''}`
-                : 'Timestamp unavailable';
-            const detail = runStore.details.get(key);
-            const pending = runStore.pendingReruns.get(key);
-            if (pending) {
-                const pendingNode = text(statusNode, 'span', pending.ambiguous ? 'Rerun uncertain' : 'Rerun pending', PENDING_CLASS);
-                pendingNode.title = pending.message;
-            }
-            const cancel = runStore.pendingCancels.get(key);
-            if (cancel && !cancel.inFlight) text(statusNode, 'span', CANCEL_REQUESTED, PENDING_CLASS);
-            const actions = document.createElement('div');
-            actions.className = 'run-actions';
-            if (activeStates.has(run.status)) {
-                const cancelButton = document.createElement('button');
-                cancelButton.type = 'button';
-                cancelButton.className = 'button quiet cancel-run';
-                cancelButton.dataset.focusKey = `${key}:cancel`;
-                cancelButton.setAttribute('aria-label', `Cancel run ${titleValue}`);
-                cancelButton.textContent = cancel?.inFlight ? 'Cancelling…' : 'Cancel';
-                cancelButton.disabled = !canCancel(run, cancel, Date.now());
-                cancelButton.addEventListener('click', () => cancelRun(item));
-                actions.append(cancelButton);
-            }
-            const githubUrl = safeGitHubUrl(run.html_url);
-            const linkCell = document.createElement('div');
-            linkCell.className = 'run-link';
-            if (githubUrl) {
-                const link = document.createElement('a');
-                link.href = githubUrl;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = 'GitHub ↗';
-                link.title = 'Open run on GitHub';
-                link.dataset.focusKey = `${key}:github`;
-                linkCell.append(link);
-            }
-            const panel = document.createElement('section');
-            panel.className = 'run-details';
-            panel.hidden = detail?.expanded !== true;
-            panel.id = `cim-run-details-${encodeURIComponent(key)}`;
-            title.dataset.focusKey = `${key}:toggle`;
-            title.setAttribute('aria-expanded', String(detail?.expanded === true));
-            title.setAttribute('aria-controls', panel.id);
-            title.setAttribute('aria-label', `${detail?.expanded ? 'Hide' : 'Show'} jobs and steps for ${titleValue}`);
-            title.addEventListener('click', (event) => {
-                if (plainClick(event)) toggleDetails(key);
-            });
-            card.addEventListener('click', (event) => {
-                if (!plainClick(event) || event.target.closest('.run-details') || event.target.closest(ROW_CONTROLS)) return;
-                title.focus({ preventScroll: true });
-                title.click();
-            });
-            if (detail?.expanded) renderDetails(panel, item, detail);
-            card.prepend(statusNode, identity);
-            card.append(runNumber, time, actions, linkCell, panel);
-            list.append(card);
+        for (const key of cards.keys()) if (!runStore.runs.has(key)) cards.delete(key);
+        const deferred = [];
+        const nodes = shown.map(([key, item]) => cardFor(key, item, deferred));
+        if (!entries.length && state.initialLoading) nodes.unshift(loadingNote);
+        placeNodes(list, nodes);
+        watchSelection(deferred);
+        if (focusKey && document.activeElement !== focused) {
+            const next = [...list.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === focusKey);
+            if (next && !next.disabled) next.focus({ preventScroll: true });
+            else next?.closest('.run-card')?.querySelector('.run-toggle')?.focus({ preventScroll: true });
         }
-        if (focusKey) {
-            const focused = [...list.querySelectorAll('[data-focus-key]')].find((node) => node.dataset.focusKey === focusKey);
-            if (focused && !focused.disabled) focused.focus({ preventScroll: true });
-            else focused?.closest('.run-card')?.querySelector('.run-toggle')?.focus({ preventScroll: true });
-        }
-        $('no-runs').hidden = entries.length > 0 || state.initialLoading || runStore.errors.size > 0;
-        $('filtered-empty').hidden = shown.length > 0 || entries.length === 0;
+        const tokenMissing = state.profiles.some((profile) => !profile.token && (chosen === ALL || profile.id === chosen));
+        $('no-runs').hidden = entries.length > 0 || state.initialLoading || runStore.errors.size > 0 || tokenMissing;
+        const nothingMatches = shown.length === 0 && entries.length > 0;
+        $('filtered-empty').hidden = !nothingMatches;
+        if (nothingMatches) setText($('filtered-reason'), `Active filters: ${describeFilters(filters)}.`);
         const older = runStore.historyTargets(chosen === ALL ? null : chosen);
         $('older').disabled = !older.length || state.loading;
-        $('older').textContent = state.loading ? 'Loading…' : 'Load older runs';
+        setText($('older'), state.loading ? 'Loading…' : 'Load older runs');
         return shown.map(([key]) => key);
+    }
+    function buildCard(key, item) {
+        const { run, repo, profileName } = item;
+        const status = statusOf(run);
+        const card = document.createElement('article');
+        card.className = 'run-card';
+        const titleValue = run.display_title || run.name || WORKFLOW_RUN;
+        const statusNode = document.createElement('div');
+        statusNode.className = `run-status status-${status.kind}`;
+        const icon = document.createElement('span');
+        icon.className = 'status-icon';
+        icon.setAttribute('aria-hidden', 'true');
+        statusNode.append(icon);
+        text(statusNode, 'span', status.label, 'run-status-label');
+        const identity = document.createElement('div');
+        identity.className = 'run-identity';
+        text(identity, 'span', profileName, 'profile-badge').title = profileName;
+        text(identity, 'span', repo, 'run-repo').title = repo;
+        const title = text(card, 'button', titleValue, 'run-title run-toggle');
+        title.type = 'button';
+        title.title = titleValue;
+        const branchValue = run.head_branch || 'Branch unavailable';
+        const branch = text(card, 'div', branchValue, 'run-branch');
+        branch.title = branchValue;
+        const runNumber = text(card, 'div', `#${run.run_number ?? '—'}`, 'run-number');
+        const timeValue = dateLabel(run.created_at);
+        const time = text(card, 'time', timeValue, 'run-time');
+        time.dateTime = run.created_at || '';
+        time.title = run.created_at
+            ? `${run.created_at}${Number.isNaN(Date.parse(run.created_at)) ? ' (invalid timestamp)' : ''}`
+            : 'Timestamp unavailable';
+        const detail = runStore.details.get(key);
+        const pending = runStore.pendingReruns.get(key);
+        if (pending) {
+            const pendingNode = text(statusNode, 'span', pending.ambiguous ? 'Rerun uncertain' : 'Rerun pending', PENDING_CLASS);
+            pendingNode.title = pending.message;
+        }
+        const cancel = runStore.pendingCancels.get(key);
+        if (cancel && !cancel.inFlight) text(statusNode, 'span', CANCEL_REQUESTED, PENDING_CLASS).title = CANCEL_REQUESTED_HELP;
+        const actions = document.createElement('div');
+        actions.className = 'run-actions';
+        if (activeStates.has(run.status)) {
+            const label = cancel?.inFlight ? 'Cancelling…' : 'Cancel';
+            const cancelButton = actionButton('button quiet cancel-run', label, () => cancelRun(item));
+            cancelButton.dataset.focusKey = `${key}:cancel`;
+            cancelButton.setAttribute('aria-label', `Cancel run ${titleValue}`);
+            cancelButton.disabled = !canCancel(run, cancel, Date.now());
+            actions.append(cancelButton);
+        }
+        const githubUrl = safeGitHubUrl(run.html_url);
+        const linkCell = document.createElement('div');
+        linkCell.className = 'run-link';
+        if (githubUrl) {
+            const link = externalLink(githubUrl, 'GitHub ↗');
+            link.title = 'Open run on GitHub';
+            link.dataset.focusKey = `${key}:github`;
+            linkCell.append(link);
+        }
+        const panel = document.createElement('section');
+        panel.className = 'run-details';
+        panel.hidden = detail?.expanded !== true;
+        panel.id = `cim-run-details-${encodeURIComponent(key)}`;
+        title.dataset.focusKey = `${key}:toggle`;
+        title.setAttribute('aria-expanded', String(detail?.expanded === true));
+        title.setAttribute('aria-controls', panel.id);
+        title.setAttribute('aria-label', `${detail?.expanded ? 'Hide' : 'Show'} jobs and steps for ${titleValue}`);
+        title.addEventListener('click', (event) => {
+            if (plainClick(event)) toggleDetails(key);
+        });
+        card.addEventListener('click', (event) => {
+            if (!plainClick(event) || event.target.closest('.run-details') || event.target.closest(ROW_CONTROLS)) return;
+            title.focus({ preventScroll: true });
+            title.click();
+        });
+        if (detail?.expanded) renderDetails(panel, item, detail);
+        card.prepend(statusNode, identity);
+        card.append(runNumber, time, actions, linkCell, panel);
+        return card;
     }
     function jobState(job) {
         return job.conclusion || job.status || UNKNOWN;
@@ -452,25 +685,21 @@
                 : 'Loading jobs…'
             : `${jobs.length} of ${detail.total || jobs.length} jobs loaded`;
         text(head, 'strong', jobStatus, 'detail-job-status').title = jobStatus;
-        const refreshButton = document.createElement('button');
-        refreshButton.type = 'button';
-        refreshButton.className = QUIET_BUTTON;
-        refreshButton.textContent = 'Refresh details';
-        refreshButton.dataset.focusKey = `${runKey(item.profileId, item.repo, item.run)}:refresh`;
-        refreshButton.disabled = detail.loading;
-        refreshButton.addEventListener('click', () => {
+        const refreshButton = actionButton(QUIET_BUTTON, 'Refresh details', () => {
+            releaseCard(runKey(item.profileId, item.repo, item.run));
             detail.permissionDenied = false;
             void loadDetails(runKey(item.profileId, item.repo, item.run), true);
         });
+        refreshButton.dataset.focusKey = `${runKey(item.profileId, item.repo, item.run)}:refresh`;
+        refreshButton.disabled = detail.loading;
         head.append(refreshButton);
         panel.append(head);
         if (detail.error) text(panel, 'p', `${detail.stale ? 'Showing stale details. ' : ''}${detail.error}`, 'detail-error');
         const key = runKey(item.profileId, item.repo, item.run);
         const tracked = runStore.pendingReruns.get(key);
         if (tracked) text(panel, 'p', tracked.message, PENDING_CLASS);
-        // A cached empty snapshot stays on screen while it refreshes; only an unresolved
-        // first fetch (nothing loaded yet) has to withhold the empty notice.
-        if ((!detail.loading || detail.loaded) && !detail.error && jobs.length === 0)
+        // Only a fetch that really returned no jobs says so; a cached empty snapshot stays while it refreshes.
+        if (detail.loaded && !detail.error && jobs.length === 0)
             text(panel, 'p', 'No jobs were returned for this run attempt.', 'detail-empty');
         for (const job of jobs) {
             const box = document.createElement('article');
@@ -479,11 +708,7 @@
             title.className = 'job-title';
             const href = safeGitHubUrl(job.html_url);
             if (href) {
-                const link = document.createElement('a');
-                link.href = href;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = job.name || 'Unnamed job';
+                const link = externalLink(href, job.name || 'Unnamed job');
                 link.dataset.focusKey = `${runKey(item.profileId, item.repo, item.run)}:job:${job.id}`;
                 title.append(link);
             } else text(title, 'strong', job.name || 'Unnamed job');
@@ -516,32 +741,26 @@
             [false, 'Re-run all jobs'],
             [true, 'Re-run failed jobs'],
         ]) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = QUIET_BUTTON;
-            button.textContent = label;
+            const button = actionButton(QUIET_BUTTON, label, () => rerun(item, failedOnly));
             button.dataset.focusKey = `${key}:${failedOnly ? 'failed' : 'all'}`;
             const reason = rerunBlockReason(run, { failedOnly, jobs, now: Date.now() });
             const blocked = Boolean(tracked) || detail.rerunBusy;
             button.disabled = Boolean(reason || blocked);
             if (reason || tracked) button.title = reason || 'Waiting for GitHub to confirm a new attempt.';
-            button.addEventListener('click', () => rerun(item, failedOnly));
             controls.append(button);
             if (reason) text(controls, 'span', reason, 'rerun-reason');
         }
         if (tracked?.ambiguous) {
-            const acknowledge = document.createElement('button');
-            acknowledge.type = 'button';
-            acknowledge.className = QUIET_BUTTON;
-            acknowledge.dataset.focusKey = `${key}:acknowledge`;
-            acknowledge.textContent = 'I checked GitHub; allow another request';
-            acknowledge.addEventListener('click', () => {
+            const acknowledge = actionButton(QUIET_BUTTON, 'I checked GitHub; allow another request', () => {
+                releaseCard(key);
                 detail.rerunBusy = false;
                 runStore.pendingReruns.delete(key);
                 render();
             });
+            acknowledge.dataset.focusKey = `${key}:acknowledge`;
             controls.append(acknowledge);
         }
+        if (detail.rerunError) text(controls, 'span', detail.rerunError, 'rerun-error').setAttribute('role', 'alert');
         panel.append(controls);
     }
     function reconcileDetails(visibleKeys) {
@@ -577,6 +796,7 @@
             loading: false,
             error: '',
         };
+        releaseCard(key);
         detail.expanded = !detail.expanded;
         runStore.details.set(key, detail);
         if (detail.expanded) void loadDetails(key, true);
@@ -585,6 +805,10 @@
             detail.loading = false;
         }
         render();
+    }
+    // Why this repository cannot be requested right now, or ''.
+    function blockedReason(entry, repo) {
+        return entry.client.blockedError()?.message || (entry.suspendedRepos.has(repoKey(repo)) ? PAUSED_DETAILS : '');
     }
     // Returns how many GitHub requests it made, for the poll's request budget.
     async function loadDetails(key, force = false) {
@@ -601,7 +825,15 @@
         if (!force && detail.loaded && !runStore.pendingReruns.get(key) && !activeStates.has(live.run.status)) return 0;
         const profile = state.profiles.find((candidate) => candidate.id === live.profileId),
             entry = profile && clientFor(profile);
-        if (!profile || !entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(live.repo))) return 0;
+        if (!entry) return 0;
+        const blocked = blockedReason(entry, live.repo);
+        if (blocked) {
+            detail.error = blocked;
+            detail.stale = Boolean(detail.loaded);
+            detail.refreshAfterAttempt = true;
+            render();
+            return 0;
+        }
         const target = { profileId: live.profileId, token: profile.token, repo: live.repo, runId: live.run.id };
         const controller = new AbortController(),
             op = { controller, profileId: target.profileId, token: target.token, repo: target.repo, runId: target.runId };
@@ -733,7 +965,9 @@
             });
             resetJobs(detail, detail.attempt);
         };
+        releaseCard(key);
         detail.rerunBusy = true;
+        detail.rerunError = '';
         state.operations.add(op);
         render();
         try {
@@ -765,7 +999,7 @@
             if (runStore.details.get(key) !== detail) return;
             detail.rerunBusy = false;
             if (error.ambiguous) track(true);
-            else if (error.kind !== CANCELLED) detail.error = error.message;
+            else if (error.kind !== CANCELLED) detail.rerunError = error.message;
         } finally {
             done(op);
             if (runStore.details.get(key) === detail) render();
@@ -784,6 +1018,9 @@
             token = profile.token;
         const owned = () => state.clients.get(profile.id) === entry && entry.token === token;
         const tracked = { profileId: profile.id, repo: item.repo, runId: live.id, token, at: Date.now(), inFlight: true };
+        const notice = `cancel:${key}`;
+        clearNotice(notice);
+        releaseCard(key);
         runStore.pendingCancels.set(key, tracked);
         state.operations.add(op);
         render();
@@ -798,10 +1035,11 @@
         } catch (error) {
             if (runStore.pendingCancels.get(key) === tracked) runStore.pendingCancels.delete(key);
             if (!owned() || (error.kind === CANCELLED && !error.ambiguous)) return;
+            let message = error.message;
             if (error.ambiguous)
-                setFeedback('The cancel request may not have reached GitHub; check the run and try again if it is still going.', ERROR);
-            else if (error.status === 409) setFeedback('GitHub could not cancel this run; it may have already finished.', ERROR);
-            else setFeedback(error.message, ERROR);
+                message = 'The cancel request may not have reached GitHub; check the run and try again if it is still going.';
+            else if (error.status === 409) message = 'GitHub could not cancel this run; it may have already finished.';
+            notify(notice, `${profile.name} · ${item.repo} #${live.run_number ?? '—'}: ${message}`, { url: live.html_url });
         } finally {
             done(op);
             render();
@@ -878,26 +1116,22 @@
             if (state.pinOperations.get(key)?.controller === controller) state.pinOperations.delete(key);
         }
     }
+    function setOptions(select, options) {
+        drawOnChange(select, options, () => {
+            const prior = select.value;
+            select.replaceChildren(...options.map(([label, value]) => new Option(label, value)));
+            if (options.some(([, value]) => value === prior)) select.value = prior;
+        });
+    }
     // Rebuilds the options from the loaded runs, keeping the current choices.
     function drawFilterOptions() {
         const profileSelect = $(FILTER_SELECTS.profile);
-        profileSelect.replaceChildren(
-            new Option('All profiles', ALL),
-            ...state.profiles.map((profile) => new Option(profile.name, profile.id))
-        );
+        setOptions(profileSelect, [['All profiles', ALL], ...state.profiles.map((profile) => [profile.name, profile.id])]);
         if (!state.profiles.some((profile) => profile.id === state.profileFilter)) state.profileFilter = ALL;
         profileSelect.value = state.profileFilter;
         profileSelect.disabled = state.profiles.length === 0;
-        const filter = (key, values, label) => {
-            const select = $(FILTER_SELECTS[key]);
-            const prior = select.value;
-            select.replaceChildren(
-                new Option(`All ${label}`, ALL),
-                ...[...new Set(values)].sort().map((value) => new Option(value, value))
-            );
-            const has = (value) => [...select.options].some((option) => option.value === value);
-            if (has(prior)) select.value = prior;
-        };
+        const filter = (key, values, label) =>
+            setOptions($(FILTER_SELECTS[key]), [[`All ${label}`, ALL], ...[...new Set(values)].sort().map((value) => [value, value])]);
         const visible = [...runStore.runs.values()].filter((item) => state.profileFilter === ALL || item.profileId === state.profileFilter);
         filter(
             'repo',
@@ -1002,26 +1236,27 @@
         return requests;
     }
     async function refreshLatest(signal) {
-        const results = new Map();
         const profiles = currentProfiles();
         const cycleEpoch = state.epoch;
+        const stale = () => signal.aborted || cycleEpoch !== state.epoch;
         let expectedRequests = 0;
         const latestRuns = [];
         const listedRepos = new Set();
         const listedRuns = new Set();
         let dropped = [];
-        for (const profile of profiles) {
-            if (signal.aborted || cycleEpoch !== state.epoch) break;
+        // Repositories of one profile stay one after another; profiles do not wait for each other.
+        async function listProfile(profile) {
             const entry = clientFor(profile);
+            const replaced = () => stale() || state.clients.get(profile.id) !== entry;
             for (const repo of profile.repos) {
-                if (signal.aborted || cycleEpoch !== state.epoch) break;
+                if (stale()) break;
                 const key = profileKey(profile.id, repo);
                 if (!entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(repo))) continue;
                 const [owner, name] = repo.split('/');
                 expectedRequests++;
                 try {
                     const value = await entry.client.listRuns(owner, name, { signal });
-                    if (signal.aborted || cycleEpoch !== state.epoch || state.clients.get(profile.id) !== entry) continue;
+                    if (replaced()) continue;
                     listedRepos.add(key);
                     for (const run of value.runs) {
                         const applied = runStore.applyRun(
@@ -1032,18 +1267,23 @@
                         latestRuns.push(run);
                     }
                     if (!runStore.historyStarted.has(key)) runStore.historyLinks.set(key, value.links.next || null);
-                    results.set(key, { runs: value.runs });
+                    runStore.errors.delete(key);
                 } catch (error) {
-                    if (error.kind === CANCELLED || signal.aborted || cycleEpoch !== state.epoch) continue;
+                    if (error.kind === CANCELLED || replaced()) continue;
                     if (isAccessError(error)) entry.suspendedRepos.add(repoKey(repo));
-                    results.set(key, { error });
+                    runStore.errors.set(key, error.message);
                 }
+                scheduleUpdate();
             }
         }
+        await Promise.all(profiles.map(listProfile));
         // Pending reruns and dispatches track exact-ID metadata independently of expansion/filter; jobs only while visible.
         const kinds = [
             { pending: runStore.pendingReruns, policy: { settle: settleRerun } },
-            { pending: runStore.pendingDispatches, policy: { settle: settleDispatch, notFound: (key, tracked) => runStore.retryDispatch(key, tracked) } },
+            {
+                pending: runStore.pendingDispatches,
+                policy: { settle: settleDispatch, notFound: (key, tracked) => runStore.retryDispatch(key, tracked) },
+            },
         ];
         const cycle = { signal, epoch: cycleEpoch };
         if (pageVisible()) {
@@ -1073,15 +1313,12 @@
                 item = runStore.runs.get(key);
             if (!detail || !item) continue;
             const entry = state.clients.get(item.profileId);
-            if (!entry || !entry.client.canRequest(Date.now()) || entry.suspendedRepos.has(repoKey(item.repo))) {
-                forceRefreshPending ||= state.forceDetailsRefresh;
-                continue;
-            }
-            if (state.forceDetailsRefresh) detail.permissionDenied = false;
+            if (!entry || blockedReason(entry, item.repo)) forceRefreshPending ||= state.forceDetailsRefresh;
+            else if (state.forceDetailsRefresh) detail.permissionDenied = false;
             expectedRequests += await loadDetails(key, true);
         }
         if (!signal.aborted) state.forceDetailsRefresh = forceRefreshPending;
-        if (signal.aborted || cycleEpoch !== state.epoch) return { results, continueMonitoring: false };
+        if (stale()) return { continueMonitoring: false };
         const now = Date.now();
         const eligibleNow = profiles.some((profile) => {
             const entry = state.clients.get(profile.id);
@@ -1091,18 +1328,27 @@
             .map((profile) => state.clients.get(profile.id)?.client)
             .filter((client) => client && !client.authInvalid && client.retryAt > now)
             .map((client) => client.retryAt);
+        // A blocked run cannot be polled, so it must not hold the fast cadence.
+        const pollable = ({ profileId, repo }) => {
+            const entry = state.clients.get(profileId);
+            return Boolean(entry) && !blockedReason(entry, repo);
+        };
+        const followed = [
+            ...visibleDetailKeys.map((key) => runStore.runs.get(key)),
+            ...runStore.pendingReruns.values(),
+            ...runStore.pendingDispatches.values(),
+        ];
         const active =
             latestRuns.some((run) => activeStates.has(run.status)) ||
             dropped.some((key) => activeStates.has(runStore.runs.get(key)?.run.status)) ||
-            visibleDetailKeys.length > 0 ||
-            runStore.pendingReruns.size > 0 ||
-            runStore.pendingDispatches.size > 0;
+            followed.some((tracked) => tracked && pollable(tracked));
         const nextAt = monitor.nextPollAt(expectedRequests, active, cooldowns);
-        return { results, nextAt, continueMonitoring: eligibleNow || cooldowns.length > 0 };
+        return { listed: listedRepos.size > 0, nextAt, continueMonitoring: eligibleNow || cooldowns.length > 0 };
     }
     function updateMonitorLabel() {
-        const enabled = pageVisible() && currentProfiles().length > 0;
-        const clients = state.profiles.map((profile) => state.clients.get(profile.id)).filter(Boolean);
+        // Profiles without a token are not polled, so they say nothing about health.
+        const clients = currentProfiles().map(clientFor);
+        const enabled = pageVisible() && clients.length > 0;
         const needsToken = clients.filter(({ client }) => client.authInvalid).length;
         const gatedRepos = clients.reduce((count, entry) => count + entry.suspendedRepos.size, 0);
         const rateLimited = clients.some(({ client }) => client.retryAt > Date.now());
@@ -1116,11 +1362,11 @@
               ? 'Paused · update token'
               : gatedRepos === allRepos && allRepos > 0
                 ? 'Paused · check repository access'
-                : !eligible && rateLimited
-                  ? 'Rate limited · waiting'
-                  : !eligible && needsToken
-                    ? 'Paused · update token or check access'
-                    : MONITOR_OK;
+                : eligible
+                  ? MONITOR_OK
+                  : rateLimited
+                    ? 'Rate limited · waiting'
+                    : 'Paused · update token or check access';
         setMonitorLabel(monitorText, monitorText === MONITOR_OK);
     }
     async function applySettings(profiles) {
@@ -1174,6 +1420,7 @@
         for (const id of changed) {
             try {
                 state.dispatchController?.handleProfileChange(id);
+                if (!incoming.has(id)) state.dispatchController?.forgetDrafts(id);
             } catch {
                 /* Dispatch form clears only its changed target. */
             }
@@ -1189,6 +1436,7 @@
     async function loadOlder() {
         if (state.loading) return;
         state.loading = true;
+        clearNotice(OLDER_NOTICE);
         render();
         const selected = $(FILTER_SELECTS.profile).value;
         const targets = runStore.historyTargets(selected === ALL ? null : selected);
@@ -1228,7 +1476,7 @@
             state.loading = false;
             update();
         }
-        if (errors.length) setFeedback(errors.join('\n'), ERROR);
+        if (errors.length) notify(OLDER_NOTICE, errors.join('\n'));
     }
     const settingsDialog = CimSettingsDialog.createSettingsController({
         document,
@@ -1241,20 +1489,42 @@
         endOperation: done,
         reload: () => loadSettings(),
         isVisible: pageVisible,
-        onTested: updateMonitorLabel,
-        onSaved: () => setFeedback('Connection saved. Run monitoring is read-only; reruns require Actions write permission.', ''),
+        onTested: ({ confirmed } = {}) => {
+            updateMonitorLabel();
+            if (confirmed) void monitor.refresh();
+        },
+        onSaved: () => {
+            clearNotice(STORAGE_NOTICE);
+            setFeedback('Connection saved. Run monitoring is read-only; reruns require Actions write permission.', '');
+        },
         onStorageError: reportStorageError,
     });
-    $('settings-open').addEventListener('click', settingsDialog.open);
-    $('setup-open').addEventListener('click', settingsDialog.open);
+    $('settings-open').addEventListener('click', () => settingsDialog.open());
+    $('setup-open').addEventListener('click', () => settingsDialog.open());
+    $('clear-filters').addEventListener('click', clearFilters);
     $(FILTER_SELECTS.profile).addEventListener('change', () => {
         state.profileFilter = $(FILTER_SELECTS.profile).value;
         onFilterChange('profile');
     });
+    // Room for the longer label is reserved up front so the header does not shift.
+    $('refresh').textContent = REFRESHING_LABEL;
+    $('refresh').style.minWidth = `${$('refresh').offsetWidth}px`;
+    $('refresh').textContent = REFRESH_LABEL;
+    let refreshing = null;
+    function showRefreshing(busy) {
+        $('refresh').textContent = busy ? REFRESHING_LABEL : REFRESH_LABEL;
+        $('refresh').setAttribute('aria-busy', String(busy));
+    }
     $('refresh').addEventListener('click', () => {
         for (const entry of state.clients.values()) entry.suspendedRepos.clear();
         state.forceDetailsRefresh = true;
-        void monitor.refresh();
+        render();
+        showRefreshing(true);
+        const cycle = monitor.refresh();
+        refreshing = cycle;
+        void cycle.finally(() => {
+            if (refreshing === cycle) showRefreshing(false);
+        });
     });
     $('older').addEventListener('click', () => {
         void loadOlder();
@@ -1273,7 +1543,32 @@
     document.addEventListener('click', (event) => {
         if (!$(STATUS_MENU).contains(event.target)) $(STATUS_MENU).open = false;
     });
-    $('search').addEventListener('input', update);
+    let searchTimer = null;
+    function flushSearch() {
+        if (searchTimer === null) return;
+        clearTimeout(searchTimer);
+        searchTimer = null;
+        update();
+    }
+    $('search').addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(flushSearch, SEARCH_DELAY_MS);
+    });
+    $('search').addEventListener('blur', flushSearch);
+    $('search').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') flushSearch();
+    });
+    document.addEventListener('pointerdown', () => (pointerDown = true), true);
+    for (const type of ['pointerup', 'pointercancel'])
+        document.addEventListener(
+            type,
+            () => {
+                pointerDown = false;
+                // After the click this release may produce.
+                setTimeout(catchUp);
+            },
+            true
+        );
     for (const [key, id] of Object.entries(FILTER_SELECTS))
         if (key !== 'profile') $(id).addEventListener('change', () => onFilterChange(key));
     document.addEventListener('visibilitychange', () => {
@@ -1286,7 +1581,10 @@
                 /* Uncertain POSTs gate until acknowledged. */
             }
             render();
-        } else void monitor.resume();
+        } else {
+            void monitor.resume();
+            state.dispatchController?.handleVisible();
+        }
         updateMonitorLabel();
     });
     window.addEventListener('pagehide', () => {
@@ -1314,7 +1612,9 @@
         clearTimeout(storageTimer);
         storageTimer = setTimeout(() => {
             if (settingsDialog.isWriting()) return;
-            void loadSettings().catch(() => reportStorageError('Could not reload changed profile settings from browser storage.'));
+            void loadSettings()
+                .then(() => clearNotice(STORAGE_NOTICE))
+                .catch(() => reportStorageError('Could not reload changed profile settings from browser storage.'));
         }, 60);
     });
     if (globalThis.CimDispatch && typeof globalThis.CimDispatch.createDispatchController === 'function') {
@@ -1324,6 +1624,13 @@
                 getProfiles: () => currentProfiles(),
                 getClientEntry: (id) => state.clients.get(id) || null,
                 onDispatched: (info) => pinDispatchedRun(info),
+                onUncertain: ({ profileId, repo, workflowName, ref, workflowUrl }) =>
+                    notify(
+                        `dispatch:${profileId}/${repo}/${workflowName}/${ref}`,
+                        `${profileName(profileId)} · ${repo}: ${workflowName} on ${ref} may have been started. ` +
+                            'Check GitHub before starting it again.',
+                        { kind: WARNING, url: workflowUrl }
+                    ),
                 isVisible: pageVisible,
             });
         } catch {
@@ -1331,10 +1638,11 @@
         }
     }
     $('new-run')?.addEventListener('click', () => {
+        clearNotice(NEW_RUN_NOTICE);
         try {
             state.dispatchController?.open();
         } catch {
-            setFeedback('New run is unavailable.', ERROR);
+            notify(NEW_RUN_NOTICE, 'New run is unavailable.');
         }
     });
     restoreFilters();
