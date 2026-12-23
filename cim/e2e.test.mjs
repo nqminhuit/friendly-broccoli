@@ -1,37 +1,18 @@
-import { test, before, after } from 'node:test';
+import { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CHROME, it, launchChrome, sleep } from '../test/chrome.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CHROME = [process.env.CHROME, '/opt/google/chrome/chrome', '/usr/bin/google-chrome'].find((item) => item && fs.existsSync(item));
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let chrome, ws, profile, pageSession, workerSession, extensionId, nextId = 0;
-const pending = new Map();
+let browser, send, pageSession, workerSession, extensionId;
+const evaluate = (expression) => browser.evaluate(pageSession, expression);
+const evaluateWorker = (expression) => browser.evaluate(workerSession, expression);
 
-function send(method, params = {}, sessionId) {
-    return new Promise((resolve, reject) => {
-        const id = ++nextId;
-        pending.set(id, { resolve, reject });
-        ws.send(JSON.stringify({ id, method, params, sessionId }));
-    });
-}
-async function evaluate(expression) {
-    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, pageSession);
-    if (result.result.exceptionDetails) throw new Error(result.result.exceptionDetails.exception.description);
-    return result.result.result.value;
-}
 async function clickNode(expression) {
     const point = await evaluate(`(() => { const node=${expression}; node.scrollIntoView({block:'center',inline:'center'}); const r=node.getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
     await send('Input.dispatchMouseEvent', {type:'mousePressed',button:'left',clickCount:1,...point}, pageSession);
     await send('Input.dispatchMouseEvent', {type:'mouseReleased',button:'left',clickCount:1,...point}, pageSession);
-}
-async function evaluateWorker(expression) {
-    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, workerSession);
-    if (result.result.exceptionDetails) throw new Error(result.result.exceptionDetails.exception.description);
-    return result.result.result.value;
 }
 // Safe platform diagnostics for failures: versions and context counts only, never PATs.
 async function platformInfo() {
@@ -39,7 +20,7 @@ async function platformInfo() {
         const ua = await evaluate(`navigator.userAgent`);
         const contexts = await evaluate(`chrome.runtime.getContexts({contextTypes:['TAB'], documentUrls:[chrome.runtime.getURL('dashboard.html')]}).then(list=>list.length).catch(error=>String(error && error.message || error))`);
         let product = 'unknown';
-        try { product = (await send('Browser.getVersion')).result.product; } catch { /* Keep ua fallback. */ }
+        try { product = (await send('Browser.getVersion')).product; } catch { /* Keep ua fallback. */ }
         return `node=${process.version} chrome=${product} ua=${ua} dashboardContexts=${contexts} extension=${extensionId}`;
     } catch (error) { return `diagnostic failed: ${error.message}`; }
 }
@@ -113,34 +94,20 @@ async function waitFor(expression, timeout = 7000) {
 
 before(async () => {
     if (!CHROME) return;
-    profile = fs.mkdtempSync(path.join('/tmp/opencode', 'cim-e2e-'));
-    const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--enable-unsafe-extension-debugging'];
-    if (process.env.CI) args.push('--no-sandbox');
-    chrome = spawn(CHROME, [...args, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    chrome.stderr.on('data', (data) => { stderr = (stderr + data).slice(-4000); });
-    let version;
-    for (let i = 0; i < 150 && !version && chrome.exitCode === null; i++) {
-        try {
-            const port = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0];
-            version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-        } catch { await sleep(200); }
-    }
-    if (!version) throw new Error(`Chrome did not start (exit ${chrome.exitCode}):\n${stderr}`);
-    ws = new WebSocket(version.webSocketDebuggerUrl);
-    await new Promise((resolve) => { ws.onopen = resolve; });
-    ws.onmessage = (event) => {
-        const message = JSON.parse(event.data);
-        if (message.method === 'Runtime.exceptionThrown') { const text = message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text || 'unknown page exception'; runtimeErrors.push(String(text).slice(0, 500)); console.error('CIM E2E page exception:', text); }
-        if (pending.has(message.id)) {
-            const item = pending.get(message.id); pending.delete(message.id);
-            if (message.error) item.reject(new Error(message.error.message)); else item.resolve(message);
-        }
-    };
-    extensionId = (await send('Extensions.loadUnpacked', { path: HERE })).result.id;
-    await sleep(600);
-    const target = (await send('Target.createTarget', { url: 'about:blank' })).result.targetId;
-    pageSession = (await send('Target.attachToTarget', { targetId: target, flatten: true })).result.sessionId;
+    browser = await launchChrome({
+        extensions: [HERE],
+        onEvent: (message) => {
+            if (message.method !== 'Runtime.exceptionThrown') return;
+            const details = message.params.exceptionDetails;
+            const text = String(details.exception?.description || details.text || 'unknown page exception').slice(0, 500);
+            runtimeErrors.push(text);
+            console.error('CIM E2E page exception:', text);
+        },
+    });
+    ({ send } = browser);
+    extensionId = browser.extensionIds[0];
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+    pageSession = (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
     await send('Page.enable', {}, pageSession);
     await send('Runtime.enable', {}, pageSession);
     const mock = `(() => {
@@ -268,34 +235,16 @@ before(async () => {
       };
     })()`;
     await send('Page.addScriptToEvaluateOnNewDocument', { source: mock }, pageSession);
-    await send('Page.navigate', { url: `chrome-extension://${extensionId}/dashboard.html` }, pageSession);
-    try {
-        for (let attempt = 0; attempt < 20 && !workerSession; attempt++) {
-            const targets = (await send('Target.getTargets')).result.targetInfos || [];
-            const worker = targets.find((entry) => entry.type === 'service_worker' && String(entry.url || '').startsWith(`chrome-extension://${extensionId}/`));
-            if (worker) {
-                workerSession = (await send('Target.attachToTarget', { targetId: worker.targetId, flatten: true })).result.sessionId;
-                await send('Runtime.enable', {}, workerSession);
-            } else await sleep(200);
-        }
-    } catch { workerSession = null; }
+    await browser.navigate(pageSession, `chrome-extension://${extensionId}/dashboard.html`);
+    workerSession = await browser.attachWorker(extensionId);
 });
 
 after(async () => {
-    if (runtimeErrors.length) console.error('CIM E2E unexpected page exceptions:', runtimeErrors.slice(0, 5));
-    if (!CHROME) { if (runtimeErrors.length) throw new Error('Unexpected page exceptions: ' + runtimeErrors.slice(0, 3).join(' | ')); return; }
-    if (chrome && chrome.exitCode === null) {
-        const exited = new Promise((resolve) => chrome.once('exit', resolve));
-        if (ws?.readyState === WebSocket.OPEN) send('Browser.close'); else chrome.kill();
-        const killer = setTimeout(() => chrome.kill('SIGKILL'), 5000);
-        await exited; clearTimeout(killer);
-    }
-    ws?.close();
+    if (browser) await browser.close();
     if (runtimeErrors.length) throw new Error('Unexpected page exceptions: ' + runtimeErrors.slice(0, 3).join(' | '));
-    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* Leave cleanup to the OS. */ }
 });
 
-test('dashboard favicon loads from the extension without external resources', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('dashboard favicon loads from the extension without external resources', async () => {
     await waitFor(`document.readyState === 'complete'`);
     const icon = await evaluate(`(async () => {
         const link = document.querySelector('link[rel~="icon"]');
@@ -315,7 +264,7 @@ test('dashboard favicon loads from the extension without external resources', { 
     assert.ok(icon.foregroundPixels > 100, 'favicon renders a visible white glyph');
 });
 
-test('profiles route their own PATs, filter identity, paginate without rewind, and pause when hidden', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('profiles route their own PATs, filter identity, paginate without rewind, and pause when hidden', async () => {
     await waitFor(`document.querySelector('#setup-empty') && !document.querySelector('#setup-empty').hidden`);
     await evaluate(`document.querySelector('#setup-open').click()`);
     await evaluate(`document.querySelector('#profile-new').click(); document.querySelector('#profile-name').value='Personal'; document.querySelector('#repositories').value='acme/app\\nacme/forbidden'; document.querySelector('#token').value='e2e-token'; document.querySelector('#settings-form').requestSubmit()`);
@@ -413,7 +362,7 @@ test('profiles route their own PATs, filter identity, paginate without rewind, a
     assert.equal(await evaluate(`globalThis.__cimRequests.every(x=>x.url.startsWith('https://api.github.com/') && ['Bearer e2e-token','Bearer work-pat','Bearer expired-pat'].includes(x.auth))`), true);
 });
 
-test('filters except search are remembered across reloads and never leak into other tests', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('filters except search are remembered across reloads and never leak into other tests', async () => {
     const setSelect = (id, value) => evaluate(`(() => { const s = document.querySelector('${id}'); s.value = [...s.options].find((o) => o.value === ${JSON.stringify(value)} || o.text === ${JSON.stringify(value)}).value; s.dispatchEvent(new Event('change', {bubbles: true})); })()`);
     const resetFilters = async () => {
         await evaluate(`document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true}))`);
@@ -445,7 +394,7 @@ test('filters except search are remembered across reloads and never leak into ot
     assert.equal(await statusSummary(), 'All statuses');
 });
 
-test('saved filters whose option never appears are dropped after the first load', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('saved filters whose option never appears are dropped after the first load', async () => {
     try {
         await evaluate(`localStorage.setItem(${JSON.stringify(FILTERS_KEY)}, JSON.stringify({ profile: 'all', repo: 'acme/app', workflow: 'all', branch: 'gone/branch', statusMode: 'show', statuses: [] }))`);
         await reload();
@@ -462,7 +411,7 @@ test('saved filters whose option never appears are dropped after the first load'
     }
 });
 
-test('run summaries stay compact, truncate safely, and disclose details accessibly at narrow widths', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('run summaries stay compact, truncate safely, and disclose details accessibly at narrow widths', async () => {
     await evaluate(`if(document.querySelector('#settings-dialog').open) document.querySelector('#settings-close').click(); if(document.querySelector('#dispatch-dialog').open) document.querySelector('#dispatch-close').click()`);
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, pageSession);
     await evaluate(`document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#profile-filter').value='all'; document.querySelector('#profile-filter').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -496,7 +445,7 @@ test('run summaries stay compact, truncate safely, and disclose details accessib
     await send('Emulation.clearDeviceMetricsOverride', {}, pageSession);
 });
 
-test('row clicks and native keyboard disclosure leave links and details controls independent', {skip: !CHROME && 'Chrome not found'}, async () => {
+it('row clicks and native keyboard disclosure leave links and details controls independent', async () => {
     await send('Emulation.setDeviceMetricsOverride', {width:1440,height:900,deviceScaleFactor:1,mobile:false}, pageSession);
     const row = `[...document.querySelectorAll('#run-list .run-card')].find(card=>card.querySelector('.run-title').textContent==='Compile app')`;
     const expanded = () => evaluate(`${row}.querySelector('.run-toggle').getAttribute('aria-expanded')`);
@@ -525,7 +474,7 @@ test('row clicks and native keyboard disclosure leave links and details controls
     await send('Emulation.clearDeviceMetricsOverride',{},pageSession);
 });
 
-test('run hover and focus highlights preserve layout in both themes and respect reduced motion', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('run hover and focus highlights preserve layout in both themes and respect reduced motion', async () => {
     const rowExpression = "document.querySelector('#run-list .run-card')";
     const movePointer = (x, y) => send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, pageSession);
     const settled = () => waitFor(`${rowExpression}.getAnimations().length === 0`);
@@ -564,11 +513,10 @@ test('run hover and focus highlights preserve layout in both themes and respect 
 // Browser tests share one dashboard page: later tests reuse the Personal/Work
 // profiles and rotated PATs created above. Toolbar discovery stays independent
 // of that profile state and never reads tab URLs.
-test('toolbar discovers only its own dashboard context and reuses the open page', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('toolbar discovers only its own dashboard context and reuses the open page', async () => {
     const contexts = await evaluate(`chrome.runtime.getContexts({contextTypes:['TAB'], documentUrls:[chrome.runtime.getURL('dashboard.html')]}).then(list=>list.filter(entry=>entry.documentUrl===chrome.runtime.getURL('dashboard.html') && Number.isInteger(entry.tabId) && Number.isInteger(entry.windowId)).map(entry=>({tabId:entry.tabId, windowId:entry.windowId, documentUrl:entry.documentUrl})))`);
     assert.ok(contexts.length >= 1, `expected own dashboard context (${await platformInfo()})`);
     assert.ok(contexts.every((entry) => entry.documentUrl === `chrome-extension://${extensionId}/dashboard.html`), await platformInfo());
-    assert.ok(workerSession, 'the toolbar service worker attached');
     const before = await evaluateWorker(`chrome.runtime.getContexts({contextTypes:['TAB'], documentUrls:[chrome.runtime.getURL('dashboard.html')]}).then(list=>list.filter(entry=>Number.isInteger(entry.tabId)).length)`);
     const first = await evaluateWorker(`openDashboard().then(tab=>tab.id)`);
     const second = await evaluateWorker(`openDashboard().then(tab=>tab.id)`);
@@ -578,7 +526,7 @@ test('toolbar discovers only its own dashboard context and reuses the open page'
     assert.ok(contexts.some((entry) => entry.tabId === first), await platformInfo());
 });
 
-test('expanded details stay text-safe and a failed-only rerun waits for a fresh attempt', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('expanded details stay text-safe and a failed-only rerun waits for a fresh attempt', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true})); ${statusMenuScript('show', [])} document.querySelector('#profile-filter').value='all'; document.querySelector('#profile-filter').dispatchEvent(new Event('change',{bubbles:true}))`);
     await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app')`);
     await evaluate(`[...document.querySelectorAll('#run-list .run-card')].find(card=>card.textContent.includes('Compile app')).querySelector('.run-toggle').click()`);
@@ -605,7 +553,7 @@ test('expanded details stay text-safe and a failed-only rerun waits for a fresh 
 
 // A cached refresh keeps the shown jobs; its status text lives in the heading so
 // a held metadata request cannot reflow the jobs and cards below it.
-test('refreshing expanded details never moves the heading, jobs or following cards', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('refreshing expanded details never moves the heading, jobs or following cards', async () => {
     const card = `[...document.querySelectorAll('#run-list .run-card')].find((node)=>node.textContent.includes('Compile app'))`;
     const refreshButton = `${card}.querySelector('.detail-heading button')`;
     const layout = () => evaluate(`(() => {
@@ -672,7 +620,7 @@ test('refreshing expanded details never moves the heading, jobs or following car
 
 // The cached-refresh rule also covers an already-loaded empty result: the empty
 // notice must persist, or the panel and rerun controls jump as it disappears.
-test('refreshing cached empty details keeps the empty notice and panel fixed', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('refreshing cached empty details keeps the empty notice and panel fixed', async () => {
     const EMPTY_NOTICE = 'No jobs were returned for this run attempt.';
     const card = `[...document.querySelectorAll('#run-list .run-card')].find((node)=>node.textContent.includes('Work-only result'))`;
     const toggle = `${card}.querySelector('.run-toggle')`;
@@ -754,7 +702,7 @@ test('refreshing cached empty details keeps the empty notice and panel fixed', {
     }
 });
 
-test('cancel is offered only on active runs, confirms first, and clears once the run finishes', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('cancel is offered only on active runs, confirms first, and clears once the run finishes', async () => {
     const card = (title) => `[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes('${title}'))`;
     const posts = `globalThis.__cimRequests.filter(x=>x.method==='POST' && x.url.endsWith('/cancel'))`;
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true})); ${statusMenuScript('show', [])} document.querySelector('#profile-filter').value='all'; document.querySelector('#profile-filter').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -778,7 +726,7 @@ test('cancel is offered only on active runs, confirms first, and clears once the
     await evaluate(`globalThis.__run2Done=false`);
 });
 
-test('aborted sent POST stays uncertain with a single request until acknowledged', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('aborted sent POST stays uncertain with a single request until acknowledged', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#profile-filter').value='all'; document.querySelector('#profile-filter').dispatchEvent(new Event('change',{bubbles:true})); window.confirm=()=>true; globalThis.__rerunHang=false; globalThis.__rerunDeny=false;`);
     await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app')`);
     await evaluate(`var cardA=[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes('Compile app')); var tA=cardA?.querySelector('.run-toggle'); if(tA?.getAttribute('aria-expanded')==='false') tA.click();`);
@@ -802,7 +750,7 @@ test('aborted sent POST stays uncertain with a single request until acknowledged
     assert.equal(await evaluate(`[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes('Compile app')).querySelector('.rerun-controls button').disabled`), false);
 });
 
-test('queued rerun hidden before send leaves no request and no pending', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('queued rerun hidden before send leaves no request and no pending', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__rerunHang=false; globalThis.__rerunDeny=true;`);
     await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app')`);
     await evaluate(`var cardB=[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes('Compile app')); var tB=cardB?.querySelector('.run-toggle'); if(tB?.getAttribute('aria-expanded')==='false') tB.click();`);
@@ -821,7 +769,7 @@ test('queued rerun hidden before send leaves no request and no pending', { skip:
     assert.equal(await evaluate(`[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes('Compile app')).querySelector('.rerun-controls button').disabled`), false);
 });
 
-test('replacing a PAT clears only that profile pending and allows a fresh rerun', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('replacing a PAT clears only that profile pending and allows a fresh rerun', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); document.querySelector('#search').value=''; document.querySelector('#search').dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#profile-filter').value='all'; document.querySelector('#profile-filter').dispatchEvent(new Event('change',{bubbles:true})); window.confirm=()=>true; globalThis.__rerunHang=false; globalThis.__rerunDeny=false;`);
     await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app') && document.querySelector('#run-list').textContent.includes('Work-only result')`);
     await evaluate(`for (var textD of ['Compile app','Work-only result']) { var cardD=[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes(textD)); var tD=cardD?.querySelector('.run-toggle'); if(tD?.getAttribute('aria-expanded')==='false') tD.click(); }`);
@@ -852,7 +800,7 @@ test('replacing a PAT clears only that profile pending and allows a fresh rerun'
     assert.equal(await evaluate(`[...document.querySelectorAll('#run-list .run-card')].find(c=>c.textContent.includes('Work-only result')).textContent.includes('Rerun requested')`), true);
 });
 
-test('new run loads schema defaults validates and pins the exact returned run', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('new run loads schema defaults validates and pins the exact returned run', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=false; globalThis.__dispatchDenyContents=false;`);
     await waitFor(`document.querySelector('#run-list').textContent.includes('Compile app')`);
     await evaluate(`document.querySelector('#new-run').click()`);
@@ -902,7 +850,7 @@ test('new run loads schema defaults validates and pins the exact returned run', 
     assert.equal(await evaluate(`document.querySelector('#dispatch-dialog').open`), false);
 });
 
-test('new run dialog grows long prompt fields while dashboard and Settings stay compact', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('new run dialog grows long prompt fields while dashboard and Settings stay compact', async () => {
     const longText = Array.from({ length: 24 }, (_, index) => `paragraph ${index} ` + 'wrapping words '.repeat(9).trim()).join('\n\n');
     const wrappedText = 'A single long paragraph without explicit line breaks that must wrap into more lines as the viewport narrows. '.repeat(3);
     const metrics = (width, height, mobile) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile }, pageSession);
@@ -1052,7 +1000,7 @@ test('new run dialog grows long prompt fields while dashboard and Settings stay 
     assert.ok(finalRow >= 38 && finalRow <= 46, `dashboard rows stay compact after the dialog (${finalRow}px)`);
 });
 
-test('Start workflow stays still across repeated requests, scrolling and wrapped uncertainty', {skip: !CHROME && 'Chrome not found'}, async () => {
+it('Start workflow stays still across repeated requests, scrolling and wrapped uncertainty', async () => {
     const rect = () => evaluate(`(() => { const r=document.querySelector('#dispatch-start').getBoundingClientRect(), box=document.querySelector('#dispatch-dialog').getBoundingClientRect(); return {x:r.x,y:r.y,width:r.width,height:r.height,inside:r.top>=box.top && r.bottom<=box.bottom && r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight}; })()`);
     const stable = async (before,label) => {
         const after=await rect();
@@ -1103,7 +1051,7 @@ test('Start workflow stays still across repeated requests, scrolling and wrapped
     }
 });
 
-test('stale workflow loads never restore and non-dispatchable workflows cannot start', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('stale workflow loads never restore and non-dispatchable workflows cannot start', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
     await evaluate(`document.querySelector('#dispatch-profile').value=[...document.querySelector('#dispatch-profile').options].find(o=>o.text.startsWith('Personal')).value; document.querySelector('#dispatch-profile').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -1117,7 +1065,7 @@ test('stale workflow loads never restore and non-dispatchable workflows cannot s
     await evaluate(`document.querySelector('#dispatch-close').click()`);
 });
 
-test('uncertain dispatch gates retry until acknowledged and unrelated profiles stay usable', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('uncertain dispatch gates retry until acknowledged and unrelated profiles stay usable', async () => {
     const workBefore = await countAuth('Bearer work-pat');
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=true; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
@@ -1147,7 +1095,7 @@ test('uncertain dispatch gates retry until acknowledged and unrelated profiles s
     await waitFor(`globalThis.__cimRequests.filter(x=>x.auth==='Bearer work-pat').length > ${workBefore}`);
 });
 
-test('uncertain dispatch survives dialog close and reopen with ack gate', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('uncertain dispatch survives dialog close and reopen with ack gate', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=true; globalThis.__dispatchFlaky=false; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
     await evaluate(`document.querySelector('#dispatch-profile').value=[...document.querySelector('#dispatch-profile').options].find(o=>o.text.startsWith('Personal')).value; document.querySelector('#dispatch-profile').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -1178,7 +1126,7 @@ test('uncertain dispatch survives dialog close and reopen with ack gate', { skip
     await evaluate(`document.querySelector('#dispatch-close').click()`);
 });
 
-test('dialog close and immediate reopen keeps loading alive', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('dialog close and immediate reopen keeps loading alive', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=false; globalThis.__dispatchFlaky=false; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
     await evaluate(`document.querySelector('#dispatch-profile').value=[...document.querySelector('#dispatch-profile').options].find(o=>o.text.startsWith('Personal')).value; document.querySelector('#dispatch-profile').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -1191,7 +1139,7 @@ test('dialog close and immediate reopen keeps loading alive', { skip: !CHROME &&
     await evaluate(`document.querySelector('#dispatch-close').click()`);
 });
 
-test('fresh pin 404 stays transient queued without suspending the repository', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('fresh pin 404 stays transient queued without suspending the repository', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=false; globalThis.__dispatchRunId=79; globalThis.__dispatchFlaky=true; globalThis.__dispatchFlakyUsed=false; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
     await evaluate(`document.querySelector('#dispatch-profile').value=[...document.querySelector('#dispatch-profile').options].find(o=>o.text.startsWith('Personal')).value; document.querySelector('#dispatch-profile').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -1209,7 +1157,7 @@ test('fresh pin 404 stays transient queued without suspending the repository', {
     await evaluate(`globalThis.__dispatchFlaky=false; globalThis.__dispatchRunId=77; document.querySelector('#dispatch-close').click()`);
 });
 
-test('storage repo removal during schema load never restores stale dispatch data', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('storage repo removal during schema load never restores stale dispatch data', async () => {
     await evaluate(`Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'visible'}); document.dispatchEvent(new Event('visibilitychange')); window.confirm=()=>true; globalThis.__dispatchHang=false; globalThis.__dispatchFlaky=false; document.querySelector('#new-run').click()`);
     await waitFor(`document.querySelector('#dispatch-dialog').open`);
     await evaluate(`document.querySelector('#dispatch-profile').value=[...document.querySelector('#dispatch-profile').options].find(o=>o.text.startsWith('Personal')).value; document.querySelector('#dispatch-profile').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -1242,7 +1190,7 @@ async function pressRefresh() {
 const repoErrorLine = (prefix) => evaluate(`([...document.querySelectorAll('#repo-errors > div')].map((node) => node.textContent).find((text) => text.startsWith(${JSON.stringify(prefix)})) || '')`);
 const rowsLoaded = (...titles) => `[${titles.map((title) => `Boolean(${rowFor(title)})`).join(', ')}].every(Boolean)`;
 
-test('load older runs works for a repository written with capitals in Settings', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('load older runs works for a repository written with capitals in Settings', async () => {
     await setFixture('Acme/Caps', { id: 9001, runs: { 8001: fixtureRun(8001, 'Acme/Caps', { display_title: 'Caps newest' }), 8002: fixtureRun(8002, 'Acme/Caps', { display_title: 'Caps older page' }) }, pages: { 1: [8001], 2: [8002] } });
     try {
         await resetView();
@@ -1262,7 +1210,7 @@ test('load older runs works for a repository written with capitals in Settings',
     }
 });
 
-test('an expanded active run that completes shows its final jobs after the next poll', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('an expanded active run that completes shows its final jobs after the next poll', async () => {
     const repo = 'acme/live';
     await setFixture(repo, { id: 9002, runs: { 8101: fixtureRun(8101, repo, { display_title: 'Live build', status: 'in_progress', conclusion: null }) }, pages: { 1: [8101] }, jobs: { 8101: [{ id: 8201, name: 'Live job', status: 'in_progress', conclusion: null, steps: [] }] } });
     try {
@@ -1282,7 +1230,7 @@ test('an expanded active run that completes shows its final jobs after the next 
     }
 });
 
-test('an active run missing from the latest list is fetched by ID, and a 404 removes it without pausing the repository', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('an active run missing from the latest list is fetched by ID, and a 404 removes it without pausing the repository', async () => {
     const repo = 'acme/dropped';
     await setFixture(repo, { id: 9003, runs: { 8301: fixtureRun(8301, repo, { display_title: 'Dropped active', status: 'in_progress', conclusion: null }), 8302: fixtureRun(8302, repo, { display_title: 'Vanished active', status: 'in_progress', conclusion: null }) }, pages: { 1: [8301, 8302] } });
     try {
@@ -1302,7 +1250,7 @@ test('an active run missing from the latest list is fetched by ID, and a 404 rem
     }
 });
 
-test('a repository paused after 404 says how to resume and polls again after a successful Test access', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a repository paused after 404 says how to resume and polls again after a successful Test access', async () => {
     const repo = 'acme/paused';
     await setFixture(repo, { id: 9004, status: 404, runs: { 8401: fixtureRun(8401, repo, { display_title: 'Paused run' }) }, pages: { 1: [8401] } });
     try {
@@ -1326,7 +1274,7 @@ test('a repository paused after 404 says how to resume and polls again after a s
     }
 });
 
-test('expanding a run whose token expired or is rate limited says why, not that no jobs were returned', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('expanding a run whose token expired or is rate limited says why, not that no jobs were returned', async () => {
     const expired = 'acme/stale', limited = 'acme/throttled';
     await setFixture(expired, { id: 9005, runs: { 8501: fixtureRun(8501, expired, { display_title: 'Stale run' }) }, pages: { 1: [8501] } });
     await setFixture(limited, { id: 9006, runs: { 8502: fixtureRun(8502, limited, { display_title: 'Throttled run' }) }, pages: { 1: [8502] } });
@@ -1353,7 +1301,7 @@ test('expanding a run whose token expired or is rate limited says why, not that 
     }
 });
 
-test('a rate-limited profile stops requesting until its resume time while the other profile keeps polling', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a rate-limited profile stops requesting until its resume time while the other profile keeps polling', async () => {
     const limited = 'acme/ratea', healthy = 'acme/rateb';
     await setFixture(limited, { id: 9007, runs: { 8601: fixtureRun(8601, limited, { display_title: 'Limited run' }) }, pages: { 1: [8601] } });
     await setFixture(healthy, { id: 9008, runs: { 8602: fixtureRun(8602, healthy, { display_title: 'Healthy run' }) }, pages: { 1: [8602] } });
@@ -1379,7 +1327,7 @@ test('a rate-limited profile stops requesting until its resume time while the ot
     }
 });
 
-test('rows of one profile appear while another profile is still waiting for a slow repository', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('rows of one profile appear while another profile is still waiting for a slow repository', async () => {
     const slow = 'acme/slowone', fast = 'acme/fastone';
     await setFixture(slow, { id: 9009, runs: { 8701: fixtureRun(8701, slow, { display_title: 'Slow repo run' }) }, pages: { 1: [8701] } });
     await setFixture(fast, { id: 9010, runs: { 8702: fixtureRun(8702, fast, { display_title: 'Fast repo run' }) }, pages: { 1: [8702] } });
@@ -1402,7 +1350,7 @@ test('rows of one profile appear while another profile is still waiting for a sl
     }
 });
 
-test('an unchanged refresh keeps the card node, the text selection and the summary, error and filter DOM untouched', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('an unchanged refresh keeps the card node, the text selection and the summary, error and filter DOM untouched', async () => {
     const repo = 'acme/steady';
     await setFixture(repo, { id: 9011, runs: { 8801: fixtureRun(8801, repo, { display_title: 'Steady run' }) }, pages: { 1: [8801] }, jobs: { 8801: [{ id: 8901, name: 'Steady job', status: 'completed', conclusion: 'success', steps: [] }] } });
     try {
@@ -1425,7 +1373,7 @@ test('an unchanged refresh keeps the card node, the text selection and the summa
     }
 });
 
-test('a refused cancel stays in the notices through refreshes, stays visible when scrolled and goes away on Dismiss', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a refused cancel stays in the notices through refreshes, stays visible when scrolled and goes away on Dismiss', async () => {
     const repo = 'acme/cancelrefused';
     await setFixture(repo, { id: 9012, runs: { 8951: fixtureRun(8951, repo, { display_title: 'Refused cancel', status: 'in_progress', conclusion: null }) }, pages: { 1: [8951] } });
     const notice = 'GitHub could not cancel this run';
@@ -1456,7 +1404,7 @@ test('a refused cancel stays in the notices through refreshes, stays visible whe
     }
 });
 
-test('a profile without a token shows token needed with a way to Settings while other profiles keep polling', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a profile without a token shows token needed with a way to Settings while other profiles keep polling', async () => {
     await setFixture('acme/needa', { id: 9013, runs: { 9001: fixtureRun(9001, 'acme/needa', { display_title: 'Need A run' }) }, pages: { 1: [9001] } });
     await setFixture('acme/needb', { id: 9014, runs: { 9002: fixtureRun(9002, 'acme/needb', { display_title: 'Need B run' }) }, pages: { 1: [9002] } });
     try {
@@ -1483,7 +1431,7 @@ test('a profile without a token shows token needed with a way to Settings while 
     }
 });
 
-test('a denied rerun shows its error in the rerun controls until the next rerun starts', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a denied rerun shows its error in the rerun controls until the next rerun starts', async () => {
     const repo = 'acme/rerunfail';
     await setFixture(repo, { id: 9015, runs: { 9101: fixtureRun(9101, repo, { display_title: 'Rerun denied run', conclusion: 'failure' }) }, pages: { 1: [9101] }, jobs: { 9101: [{ id: 9201, name: 'Only job', status: 'completed', conclusion: 'failure', steps: [] }] } });
     const controls = `${rowFor('Rerun denied run')}.querySelector('.rerun-controls')`;
@@ -1506,7 +1454,7 @@ test('a denied rerun shows its error in the rerun controls until the next rerun 
     }
 });
 
-test('closing New run while a start is in flight leaves a notice with the workflow link, and Dismiss keeps the gate', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('closing New run while a start is in flight leaves a notice with the workflow link, and Dismiss keeps the gate', async () => {
     try {
         await resetView();
         await dismissNotices();
@@ -1536,7 +1484,7 @@ test('closing New run while a start is in flight leaves a notice with the workfl
     }
 });
 
-test('a repository paused by Load older runs says how to resume', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a repository paused by Load older runs says how to resume', async () => {
     const repo = 'acme/olderfail';
     await setFixture(repo, { id: 9016, failPage: 2, status: 404, runs: { 9301: fixtureRun(9301, repo, { display_title: 'Older first' }), 9302: fixtureRun(9302, repo, { display_title: 'Older never' }) }, pages: { 1: [9301], 2: [9302] } });
     try {
@@ -1555,7 +1503,7 @@ test('a repository paused by Load older runs says how to resume', { skip: !CHROM
     }
 });
 
-test('switching profile asks before dropping a typed token, Forget token asks first, and Test access reports progress', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('switching profile asks before dropping a typed token, Forget token asks first, and Test access reports progress', async () => {
     await setFixture('acme/typed', { id: 9017, runs: { 9401: fixtureRun(9401, 'acme/typed', { display_title: 'Typed run' }) }, pages: { 1: [9401] } });
     await setFixture('acme/testslow', { id: 9018, delayMs: 1500, runs: { 9402: fixtureRun(9402, 'acme/testslow', { display_title: 'Test slow run' }) }, pages: { 1: [9402] } });
     await setFixture('acme/testfast', { id: 9019, runs: { 9403: fixtureRun(9403, 'acme/testfast', { display_title: 'Test fast run' }) }, pages: { 1: [9403] } });
@@ -1589,7 +1537,7 @@ test('switching profile asks before dropping a typed token, Forget token asks fi
     }
 });
 
-test('Refresh shows Refreshing while a request is open, and Updated appears after a successful poll', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('Refresh shows Refreshing while a request is open, and Updated appears after a successful poll', async () => {
     const repo = 'acme/busy';
     await setFixture(repo, { id: 9020, runs: { 9501: fixtureRun(9501, repo, { display_title: 'Busy run' }) }, pages: { 1: [9501] } });
     try {
@@ -1608,7 +1556,7 @@ test('Refresh shows Refreshing while a request is open, and Updated appears afte
     }
 });
 
-test('Cancel requested explains itself in its title until GitHub reports the run finished', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('Cancel requested explains itself in its title until GitHub reports the run finished', async () => {
     const repo = 'acme/cancelok';
     await setFixture(repo, { id: 9021, runs: { 9601: fixtureRun(9601, repo, { display_title: 'Cancel ok run', status: 'in_progress', conclusion: null }) }, pages: { 1: [9601] } });
     try {
@@ -1624,7 +1572,7 @@ test('Cancel requested explains itself in its title until GitHub reports the run
     }
 });
 
-test('No matching runs names the active filters, and Clear filters resets them in the page and storage', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('No matching runs names the active filters, and Clear filters resets them in the page and storage', async () => {
     const repo = 'acme/filters';
     await setFixture(repo, { id: 9022, runs: { 9701: fixtureRun(9701, repo, { display_title: 'Filter failing', conclusion: 'failure' }) }, pages: { 1: [9701] } });
     try {
@@ -1654,7 +1602,7 @@ test('No matching runs names the active filters, and Clear filters resets them i
     }
 });
 
-test('the header actions stay inside a 320 px viewport without horizontal page overflow', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('the header actions stay inside a 320 px viewport without horizontal page overflow', async () => {
     try {
         await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: true }, pageSession);
         await waitFor(`innerWidth === 320`);
@@ -1665,7 +1613,7 @@ test('the header actions stay inside a 320 px viewport without horizontal page o
     }
 });
 
-test('a denied workflow listing names the missing permission in the form while run polling goes on', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a denied workflow listing names the missing permission in the form while run polling goes on', async () => {
     try {
         await resetView();
         await evaluate(`globalThis.__dispatchDenyContents = true; window.confirm = () => true; document.querySelector('#new-run').click()`);
@@ -1684,7 +1632,7 @@ test('a denied workflow listing names the missing permission in the form while r
 });
 
 // Must stay last: it removes the profiles earlier tests left, then checks a lone profile without a token.
-test('a single profile without a token shows token needed, not the first-time setup page', { skip: !CHROME && 'Chrome not found' }, async () => {
+it('a single profile without a token shows token needed, not the first-time setup page', async () => {
     await setFixture('acme/lonely', { id: 9023, runs: { 9801: fixtureRun(9801, 'acme/lonely', { display_title: 'Lonely run' }) }, pages: { 1: [9801] } });
     try {
         await resetView();

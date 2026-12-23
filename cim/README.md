@@ -51,9 +51,8 @@ API responses stay in the open dashboard's memory. There is no browser-sync toke
 
 ```sh
 node --test cim/*.test.cjs
-mkdir -p /tmp/opencode
 node --test cim/e2e.test.mjs
-node --test vtelex/telex.test.js vtelex/macros.test.js bcoin/infill.test.js
+node --test vtelex/*.test.js bcoin/*.test.js
 ```
 
 Browser tests load the extension into headless Chrome with mocked GitHub responses; they never use a real PAT or trigger real workflows. They skip when Chrome is absent; set `CHROME` to its executable path. CI runs Chrome without its sandbox where required. No installation or build step is needed.
